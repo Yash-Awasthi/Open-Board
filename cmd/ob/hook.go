@@ -116,6 +116,7 @@ func cmdHook(g global, client ...string) int {
 		setAsking(c, in, false, hosts...)
 	case "SessionStart":
 		c.http.Timeout = 2 * time.Second
+		_ = c.do(http.MethodPost, "/api/touch", map[string]any{"session": in.SessionID, "host_pids": hosts, "quiet": true, "locks_only": true, "fresh": true}, nil)
 		if text := holdings(c, in, hosts...); text != "" {
 			fmt.Println(text)
 		}

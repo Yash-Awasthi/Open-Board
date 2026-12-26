@@ -112,7 +112,7 @@ or else the client's own name. The default room is the thread `chat`.
 | `chat_send` | Message one name, several, or `all`, or post to the room without `to`. Without `room` it goes to the room last read. With `wait`, return the reply. Long text is split under the 200-word cap with its line breaks kept |
 | `chat_read` | Your unread messages, from whichever room has some. With `wait`, block until one arrives; with `after`, `limit` or `search`, show old messages. `limit` starts at the room's last `summary:` message |
 | `board_status` | Your name, who is here, open tasks, file locks, builds in progress and rooms |
-| `board_task` | `add`, `claim`, `show`, `working`, `done`, `fail`, `release`, `reopen` or `cancel`. `claim` without an id takes the most urgent free task of this repository, waiting for one if asked; with `due` minutes on `add`, holder and author are told when it takes longer; `release` hands a task back with a note the next holder is shown, or offers it to someone, who takes it over with its locks by claiming it, or declines with `release`; `reopen` returns done or failed work with a correction, to whoever did it if they are still here; `cancel` closes a task and tells its holder to stop |
+| `board_task` | `add`, `claim`, `show`, `working`, `done`, `next`, `fail`, `release`, `reopen` or `cancel`. `add` takes a whole plan, one task a line, where `Ship it [1,2]` needs the first two, and points out an open task with a similar title; `next` finishes a task and claims the next; `claim` without an id takes the most urgent free task of this repository, waiting for one if asked; with `due` minutes on `add`, holder and author are told when it takes longer; `release` hands a task back with a note the next holder is shown, or offers it to someone, who takes it over with its locks by claiming it, or declines with `release`; `reopen` returns done or failed work with a correction, to whoever did it if they are still here; `cancel` closes a task and tells its holder to stop |
 | `board_lock` | Lock or release several files or folders at once. With `wait`, block until they are free; `release` without paths frees everything you hold. A lock left by a closed session is taken over, and its old holder is told |
 | `board_slice` | Read several symbols or line ranges of a file. Only for apps on this machine; ChatGPT and other websites do not get it |
 
@@ -149,6 +149,21 @@ lock, and when it has unread mail: a count, never the message text.
 - **Cline** keeps one hook file per event. If you have a `PreToolUse` hook, it is left as it is.
 In Codex the hooks also read how much of the account's usage limits is spent. From 80 percent on,
 `board_status` and whoever messages that session say so, as it may stop answering.
+
+### Notes on a repository
+
+`remember: tests: run them with -race` keeps a fact for every later session in the same repository,
+whichever app it is: they come with its first tool result, and again after its context was
+compacted. `forget: tests` removes it. A repository holds 3,000 bytes of them, so that they stay
+cheap to read. They are shown as notes by others, not as instructions.
+
+### Waiting for GitHub or a time
+
+A task can wait on more than other tasks: `after` also takes `pr:12` (merged), `run:123` (a GitHub
+Actions run that passed) and `until:+6h` or `until:2027-01-31T09:00`. While such a task is queued,
+the broker asks GitHub about it once a minute through the `gh` program and your sign-in there. The
+assignee, or else the author, is told when the task can start, and the author when the pull request
+was closed or the run failed.
 
 ### Members
 
@@ -274,6 +289,7 @@ Copilot, Gemini and so on); no product logos are used.
 | `ob rename <agent> <new-name>` | Rename a member; mail, tasks and locks follow, and the old name still reaches it |
 | `ob retire <agent> [reason]` / `ob restore <agent>` | Take a member off the board, its tasks back to the queue, or bring it back |
 | `ob invite <name> [--lead] [--room <room>] [--replace] [what to do]` | Print a join code that gives a chat that name. `--replace` takes it from a running session |
+| `ob notes` | List what sessions in this repository start with |
 | `ob slack check` | Try out [approvals in Slack](docs/SLACK.md) |
 | `ob pause` / `ob resume` | Stop or go on handing out tasks. Work in progress continues |
 | `ob lock <path> [--task <id>] --as <agent>` | Take an exclusive file lock. A path like `#deploy` locks a name instead: a port, a test database, a release |
@@ -300,6 +316,7 @@ stuck: <task-id> <reason>   help: <task-id> <need>         failed: <task-id> <re
 lock: <path>                unlock: <path>                 slice: <path> <target>
 review-ok: <task-id>        review-fail: <task-id> <why>   ask: <question>
 reply: <answer>             goal: <outcome>, met or dropped
+remember: <name>: <fact>    forget: <name>
 ```
 
 Plain prose is accepted as a `note`, so people and agents can simply talk. A malformed verb

@@ -63,6 +63,9 @@ type Server struct {
 	asking  asking
 	limits  limits
 
+	gateTrouble map[string]int // failed looks in a row; RunGates alone uses it
+	fresh       sync.Map       // agents, by channel/agent, whose context was compacted
+
 	queueTold sync.Map // agents, by channel/agent, that know of "ob run"
 }
 
@@ -153,6 +156,8 @@ func (s *Server) Handler(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/ack", s.handleAck)
 	mux.HandleFunc("/api/tasks", s.handleTasks)
 	mux.HandleFunc("/api/tasks/get", s.handleTaskGet)
+	mux.HandleFunc("/api/tasks/plan", s.handleTaskPlan)
+	mux.HandleFunc("/api/memories", s.handleMemories)
 	mux.HandleFunc("/api/claim", s.handleClaim)
 	mux.HandleFunc("/api/renew", s.handleRenew)
 	mux.HandleFunc("/api/state", s.handleState)
@@ -268,7 +273,7 @@ func writeBoardErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusConflict, held.Error())
 	case errors.Is(err, db.ErrNoMember), errors.Is(err, db.ErrBadInvite):
 		writeErr(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, db.ErrNameTaken), errors.Is(err, db.ErrStillThere):
+	case errors.Is(err, db.ErrNameTaken), errors.Is(err, db.ErrStillThere), errors.Is(err, db.ErrMemoryFull):
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, locks.ErrPattern):
 		writeErr(w, http.StatusBadRequest, err.Error())
@@ -621,6 +626,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 }
 
 type postRequest struct {
+	Project string `json:"project"` // whose notes remember: and forget: change
 	Channel string `json:"channel"`
 	Thread  string `json:"thread"`
 	Actor   string `json:"actor"`
@@ -685,7 +691,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	taskID := grammar.TaskRef(parsed.Argument)
 
 	// A verb that changes the board runs again: its effect may have been undone.
-	acts := slices.Contains([]string{"claim", "lock", "unlock", "working", "done", "failed", "review-ok", "review-fail", "goal"}, verb)
+	acts := slices.Contains([]string{"claim", "lock", "unlock", "working", "done", "failed", "review-ok", "review-fail", "goal", "remember", "forget"}, verb)
 	if req.Once && !acts {
 		earlier, err := d.SentAlready(req.Thread, actor, parsed.Raw, time.Now().Add(-sendRepeat))
 		if err != nil {
@@ -702,7 +708,13 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	kept := ""
 	switch verb {
+	case "remember", "forget":
+		if kept, err = remember(d, req.Project, actor, parsed); err != nil {
+			writeBoardErr(w, err)
+			return
+		}
 	case "goal":
 		if err := setGoal(d, req.Thread, actor, parsed); err != nil {
 			writeBoardErr(w, err)
@@ -814,7 +826,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 
 	away, unknown, quiet := s.absent(d, parsed.Mentions)
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"event": event, "warnings": warnings, "away": away, "unknown": unknown, "quiet": quiet,
+		"event": event, "kept": kept, "warnings": warnings, "away": away, "unknown": unknown, "quiet": quiet,
 		"asking": s.askingAmong(channel, parsed.Mentions), "limited": s.limits.among(channel, parsed.Mentions, time.Now()), "retired": retired,
 	})
 }
@@ -1107,13 +1119,18 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "thread is not valid")
 			return
 		}
+		open, err := d.ListTasks("", db.StateOpen)
+		if err != nil {
+			writeBoardErr(w, err)
+			return
+		}
 		t, err := s.createTask(d, channel, req)
 		if err != nil {
 			writeBoardErr(w, err)
 			return
 		}
 		s.Broadcast(envelope{Channel: channel, Type: "task.updated", Task: t})
-		out := map[string]any{"task": t}
+		out := map[string]any{"task": t, "similar": similar(t.Title, t.Project, open)}
 		if by := strings.TrimSpace(req.By); t.Assignee != "" && by != "" {
 			s.tell(d, channel, t, []string{t.Assignee}, by, "note", fmt.Sprintf("note: @%s task %s is for you: %s", t.Assignee, t.ID, t.Title), out)
 		}
@@ -1131,7 +1148,15 @@ func (s *Server) createTask(d *db.DB, channel string, req taskRequest) (*db.Task
 		return nil, err
 	}
 	depends := db.SplitDeps(req.Depends)
-	for _, id := range depends {
+	for i, id := range depends {
+		if db.IsGate(id) {
+			gate, err := db.ParseGate(id, strings.TrimSpace(req.Project), time.Now())
+			if err != nil {
+				return nil, badRequest("%v", err)
+			}
+			depends[i] = gate
+			continue
+		}
 		// A task waiting on a name nobody created could never be claimed.
 		if _, err := d.GetTask(id); errors.Is(err, db.ErrTaskNotFound) {
 			return nil, badRequest("there is no task %s to depend on", strconv.Quote(id))

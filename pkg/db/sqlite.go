@@ -875,6 +875,14 @@ func unfinished(q interface {
 }, dependsOn string) ([]string, error) {
 	var out []string
 	for _, id := range SplitDeps(dependsOn) {
+		if IsGate(id) {
+			if met, err := gateMet(q, id); err != nil {
+				return nil, err
+			} else if !met {
+				out = append(out, id)
+			}
+			continue
+		}
 		var state string
 		err := q.QueryRow(`SELECT state FROM tasks WHERE id = ?`, id).Scan(&state)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -1690,6 +1698,20 @@ CREATE TABLE IF NOT EXISTS goals (
 	met INTEGER NOT NULL DEFAULT 0,
 	author TEXT NOT NULL,
 	PRIMARY KEY (thread, agent)
+);
+
+CREATE TABLE IF NOT EXISTS gates (
+	id TEXT PRIMARY KEY,
+	met INTEGER NOT NULL DEFAULT 0,
+	note TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS memories (
+	project TEXT NOT NULL,
+	key TEXT NOT NULL,
+	text TEXT NOT NULL,
+	author TEXT NOT NULL,
+	PRIMARY KEY (project, key)
 );
 `
 

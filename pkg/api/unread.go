@@ -134,7 +134,8 @@ func (s *Server) handleUnread(w http.ResponseWriter, r *http.Request) {
 		if q.Get("once") == "1" && len(threads) > 0 && !s.notices.tell(key, threads[0].LastID, time.Now()) {
 			threads = []db.ThreadUnread{}
 		}
-		reply(threads, false)
+		_, fresh := s.fresh.LoadAndDelete(key)
+		writeJSON(w, http.StatusOK, map[string]any{"agent": agent, "threads": threads, "replaced": false, "fresh": fresh})
 		return
 	}
 

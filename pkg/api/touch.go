@@ -113,6 +113,8 @@ func (s *Server) handleTouch(w http.ResponseWriter, r *http.Request) {
 		// Heavy says that a build or a test suite is about to start.
 		Heavy bool   `json:"heavy"`
 		Limit *Limit `json:"limit"`
+		// Fresh says that its context was compacted, so it has lost the project's notes.
+		Fresh bool `json:"fresh"`
 	}
 	if !decodeBody(w, r, &req) {
 		return
@@ -145,6 +147,9 @@ func (s *Server) handleTouch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if req.Fresh {
+		s.fresh.Store(channel+"/"+self, true)
+	}
 	if req.Limit != nil {
 		s.limits.set(channel+"/"+self, *req.Limit)
 	}

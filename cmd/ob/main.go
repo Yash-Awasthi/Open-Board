@@ -97,6 +97,8 @@ func run(argv []string) int {
 		return cmdHandBack(g, cmd, rest)
 	case "role", "rename", "retire", "restore", "invite":
 		return cmdMember(g, cmd, rest)
+	case "notes":
+		return cmdNotes(g, rest)
 	case "slack":
 		return cmdSlack(rest)
 	case "pause", "resume":
@@ -165,6 +167,7 @@ usage:
   ob rename <agent> <new-name>
   ob retire <agent> [reason...]               # its tasks go back to the queue; ob restore <agent> undoes it
   ob invite <name> [--lead] [--room <room>] [--replace] [what to do...]   # prints a join code for a chat
+  ob notes                                    # what sessions in this repository start with
   ob slack check                              # try out the approvals set up in slack.json
   ob pause | resume                           # stop or go on handing out tasks
   ob lock <path>|#<name> [--task <id>] --as <agent>
@@ -498,6 +501,7 @@ func cmdServe(g global, args []string) int {
 		go desk.Run(ctx)
 	}
 	go reaper.Run(ctx)
+	go srv.RunGates(ctx)
 	go store.RunBackups(ctx)
 
 	ui := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -695,7 +699,7 @@ func cmdPost(g global, args []string) int {
 		Warnings []string `json:"warnings"`
 	}
 	if err := c.do(http.MethodPost, "/api/post", map[string]any{
-		"channel": g.channel, "thread": thread, "actor": *as, "content": content,
+		"channel": g.channel, "thread": thread, "actor": *as, "content": content, "project": mcp.Project("."),
 	}, &out); err != nil {
 		return fail(err)
 	}
@@ -1054,7 +1058,7 @@ func postAs(g global, actor, thread, content string) int {
 		Warnings []string `json:"warnings"`
 	}
 	err := c.do(http.MethodPost, "/api/post", map[string]any{
-		"channel": g.channel, "thread": thread, "actor": actor, "content": content,
+		"channel": g.channel, "thread": thread, "actor": actor, "content": content, "project": mcp.Project("."),
 	}, &out)
 	if err != nil {
 		return fail(err)

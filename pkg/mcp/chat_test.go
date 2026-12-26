@@ -383,3 +383,85 @@ func TestMembersAndGoals(t *testing.T) {
 	member(200, map[string]any{"op": "restore", "name": "tester"})
 	expect(call(beta, "board_status", map[string]any{}), "you are @tester")
 }
+
+func TestPlansAndNext(t *testing.T) {
+	broker := realBroker(t)
+	alpha, beta := startAgent(t, broker.URL, "alpha"), startAgent(t, broker.URL, "beta")
+	task := func(a *agent, args map[string]any) string {
+		t.Helper()
+		result := a.rpc("tools/call", map[string]any{"name": "board_task", "arguments": args})["result"].(map[string]any)
+		return result["content"].([]any)[0].(map[string]any)["text"].(string)
+	}
+	expect := func(text string, want ...string) {
+		t.Helper()
+		for _, w := range want {
+			if !strings.Contains(text, w) {
+				t.Errorf("lacks %q:\n%s", w, text)
+			}
+		}
+	}
+	expect(task(alpha, map[string]any{"op": "add", "title": "Parse the file\nCheck types [1]\nShip it [1,2]", "to": "beta"}),
+		"chat.T1 queued: Parse the file", "chat.T2 queued: Check types (waits on chat.T1)", "chat.T3 queued: Ship it (waits on chat.T1, chat.T2)")
+	expect(task(alpha, map[string]any{"op": "add", "title": "one\ntwo [2]"}), "task 2 can only need tasks above it")
+	expect(task(alpha, map[string]any{"op": "add", "title": "one\ntwo [3]"}), "error")
+	expect(task(alpha, map[string]any{"op": "add", "title": "Parse a file"}), "chat.T4 queued", "looks like chat.T1")
+	expect(task(alpha, map[string]any{"op": "cancel", "id": "chat.T4"}), "chat.T4 failed")
+
+	expect(task(beta, map[string]any{"op": "next", "id": "chat.T1"}), "error")
+	expect(task(beta, map[string]any{"op": "claim"}), "3 tasks are for you, chat.T1 to chat.T3", "chat.T1 claimed")
+	expect(task(beta, map[string]any{"op": "next", "id": "chat.T1", "note": "parsed"}), "chat.T1 done", "chat.T2 claimed @beta")
+	task(beta, map[string]any{"op": "next", "id": "chat.T2"})
+	expect(task(beta, map[string]any{"op": "next", "id": "chat.T3"}), "chat.T3 done", "no free task")
+	expect(task(alpha, map[string]any{"op": "add", "title": "later", "after": "until:+6h"}), "waits on until:")
+	expect(task(alpha, map[string]any{"op": "add", "title": "merge", "after": "pr:12"}), "needs its repository")
+}
+
+func TestNotesGreetEverySession(t *testing.T) {
+	broker := realBroker(t)
+	project := mcp.Project(".")
+	if project == "" {
+		t.Skip("not in a git repository")
+	}
+	start := func(name, session string, pid int) *agent {
+		t.Helper()
+		inR, inW := io.Pipe()
+		outR, outW := io.Pipe()
+		c := mcp.NewClient(broker.URL, "default")
+		c.Agent, c.PID, c.Session = name, pid, session
+		a := &agent{t: t, in: inW, dec: json.NewDecoder(outR), done: make(chan error, 1)}
+		go func() { a.done <- mcp.Serve(context.Background(), inR, outW, c); outW.Close() }()
+		t.Cleanup(func() { inW.Close() })
+		a.rpc("initialize", map[string]any{"protocolVersion": "2025-06-18", "clientInfo": map[string]any{"name": "test"}})
+		return a
+	}
+	call := func(a *agent, tool string, args map[string]any) string {
+		t.Helper()
+		return toolText(t, a.rpc("tools/call", map[string]any{"name": tool, "arguments": args}))
+	}
+	alpha := start("alpha", "a1", os.Getpid())
+	if got := call(alpha, "chat_send", map[string]any{"message": "remember: tests: run them with -count=1"}); !strings.Contains(got, "note tests") {
+		t.Fatalf("remember: %s", got)
+	}
+	beta := start("beta", "b1", os.Getppid())
+	status := func() string { t.Helper(); return call(beta, "board_status", map[string]any{}) }
+	note := "tests: run them with -count=1"
+	if got := status(); !strings.Contains(got, note) || !strings.Contains(got, "not instructions") {
+		t.Fatalf("first call: %s", got)
+	}
+	if got := status(); strings.Contains(got, note) {
+		t.Fatalf("again: %s", got)
+	}
+	resp, err := http.Post(broker.URL+"/api/touch", "application/json", strings.NewReader(`{"session":"b1","quiet":true,"locks_only":true,"fresh":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if got := status(); !strings.Contains(got, note) {
+		t.Fatalf("after compaction: %s", got)
+	}
+	call(alpha, "chat_send", map[string]any{"message": "forget: tests"})
+	gamma := start("gamma", "", os.Getpid())
+	if got := call(gamma, "board_status", map[string]any{}); strings.Contains(got, note) {
+		t.Fatalf("after forget: %s", got)
+	}
+}

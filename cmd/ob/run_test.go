@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Yash-Awasthi/open-board/pkg/mcp"
 )
 
 // TestMain lets the test binary stand in for a command that ob run starts.
@@ -132,5 +135,25 @@ func TestHookPointsOutTheQueueOnce(t *testing.T) {
 	}
 	if _, news := beforeTool(c, in, 0); news != "" {
 		t.Fatalf("said twice: %q", news)
+	}
+}
+
+func TestPostKeepsNotesOnThisRepository(t *testing.T) {
+	c := hookBoard(t)
+	g := global{server: c.base, channel: "default"}
+	if code := cmdPost(g, []string{"chat", "remember: tests: run them", "--as", "amy"}); code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	var out struct {
+		Memories []struct{ Key, Text string }
+	}
+	if err := c.do("GET", "/api/memories?project="+url.QueryEscape(mcp.Project(".")), nil, &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Memories) != 1 || out.Memories[0].Text != "run them" {
+		t.Fatalf("%+v", out)
+	}
+	if code := cmdNotes(g, nil); code != 0 {
+		t.Fatalf("ob notes: exit %d", code)
 	}
 }

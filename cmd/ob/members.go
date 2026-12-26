@@ -4,12 +4,15 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/Yash-Awasthi/open-board/pkg/agents"
+	"github.com/Yash-Awasthi/open-board/pkg/db"
+	"github.com/Yash-Awasthi/open-board/pkg/mcp"
 	"github.com/Yash-Awasthi/open-board/pkg/slack"
 )
 
@@ -101,5 +104,31 @@ func cmdSlack(args []string) int {
 		return fail(err)
 	}
 	fmt.Printf("sent a test message. Commands run in these folders will be shown there in full:\n  %s\nRestart the broker (ob down, ob up) for changes to take effect.\n", strings.Join(cfg.Projects, "\n  "))
+	return 0
+}
+
+func cmdNotes(g global, args []string) int {
+	if pos, ok := parse(newFlags("notes"), args); !ok || len(pos) > 0 {
+		return misuse("usage: ob notes")
+	}
+	project := mcp.Project(".")
+	if project == "" {
+		return misuse("this is not a git repository")
+	}
+	var out struct {
+		Memories []db.Memory `json:"memories"`
+	}
+	if err := newAPIClient(g).do(http.MethodGet, "/api/memories?project="+url.QueryEscape(project), nil, &out); err != nil {
+		return fail(err)
+	}
+	if g.json {
+		return printJSON(out)
+	}
+	if len(out.Memories) == 0 {
+		fmt.Println("nothing is kept; add with: ob post chat \"remember: <name>: <fact>\"")
+	}
+	for _, m := range out.Memories {
+		fmt.Printf("%s: %s (%s)\n", m.Key, m.Text, m.Author)
+	}
 	return 0
 }

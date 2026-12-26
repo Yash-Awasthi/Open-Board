@@ -99,17 +99,17 @@ func toolDefinitions(opts Options, maxWait int) []map[string]any {
 	plain := func(kind string) map[string]any { return map[string]any{"type": kind} }
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 	num := func(desc string) map[string]any { return map[string]any{"type": "number", "description": desc} }
-	room := str("Default \"chat\"")
+	room := str("Default chat")
 
 	return []map[string]any{
-		tool("chat_send", "Message agents or people. With wait, block for the reply.",
+		tool("chat_send", "Message agents or people. wait blocks for the reply.",
 			map[string]any{
-				"to":      str("Name(s), comma separated, or all. Omit to post to the room"),
+				"to":      str("Names, or all. Omit to post to the room"),
 				"message": str("Text. Start with summary: or goal: to set the room's"),
 				"room":    str("Default: last one read"),
 				"wait":    num(fmt.Sprintf("Seconds, max %d", maxWait)),
 			}, "message"),
-		tool("chat_read", "Read your unread messages. With wait, block until one arrives. With after, limit or search, show old messages instead.",
+		tool("chat_read", "Read your unread messages. wait blocks until one arrives; after, limit or search show old ones.",
 			map[string]any{
 				"room":   str("Default: any with mail"),
 				"wait":   num(fmt.Sprintf("Seconds, max %d", maxWait)),
@@ -120,28 +120,28 @@ func toolDefinitions(opts Options, maxWait int) []map[string]any {
 		tool("board_status", "Who is here, open tasks, file locks and rooms.",
 			map[string]any{
 				"room":  str("Only this room's tasks"),
-				"state": str("Only: queued, claimed, working, done or failed"),
+				"state": str("queued, claimed, working, done or failed"),
 			}),
-		tool("board_task", "Shared tasks. claim without id takes the next free one, release hands it back, reopen returns closed work.",
+		tool("board_task", "Tasks. claim without id takes a free one, next is done plus claim, reopen returns closed work.",
 			map[string]any{
-				"op":       map[string]any{"type": "string", "enum": []string{"add", "claim", "show", "working", "done", "fail", "release", "reopen", "cancel"}},
+				"op":       map[string]any{"type": "string", "enum": []string{"add", "claim", "show", "working", "done", "next", "fail", "release", "reopen", "cancel"}},
 				"id":       str("Task id"),
-				"title":    str("For add"),
+				"title":    str("For add. Many lines make a plan; [1,2] at the end needs those lines"),
 				"room":     room,
-				"after":    str("Ids it depends on"),
+				"after":    str("Ids it needs, or pr:12, run:123, until:+6h"),
 				"contract": str("Interface to deliver"),
 				"priority": num("0 urgent to 3, default 2"),
 				"to":       str("Who does it"),
 				"due":      num("Minutes allowed"),
-				"note":     str("What changed, is left or failed"),
+				"note":     str("What changed or is left"),
 				"wait":     num("For claim: seconds"),
 			}, "op"),
 		tool("board_lock", "Lock files, folders or a #name before use. release frees them; without paths, all yours.",
 			map[string]any{
 				"paths":   map[string]any{"type": "array", "items": plain("string")},
 				"release": plain("boolean"),
-				"wait":    num("Seconds to wait if held"),
-				"task":    str("Task id; done releases its locks"),
+				"wait":    num("Seconds, if held"),
+				"task":    str("Task id; done frees its locks"),
 			}),
 		tool("board_slice", "Read parts of a file by symbol or line range.",
 			map[string]any{
@@ -157,7 +157,7 @@ func toolDefinitions(opts Options, maxWait int) []map[string]any {
 				"connector": plain("string"),
 				"tool":      plain("string"),
 				"arguments": plain("object"),
-				"thread":    str("Thread to note the call on"),
+				"thread":    str("Room to note it in"),
 			}, "connector", "tool"),
 	}
 }
@@ -303,6 +303,9 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 	}
 	if room != DefaultRoom && a.Room == "" {
 		sent += " in " + room
+	}
+	if posts.kept != "" {
+		sent += "; note " + posts.kept
 	}
 	for _, w := range posts.warnings {
 		sent += "\nwarning: " + w
@@ -665,6 +668,16 @@ func (s *session) status(ctx context.Context, raw json.RawMessage) (string, erro
 	return strings.Join(parts, "\n"), nil
 }
 
+type taskReply struct {
+	Task      taskRow   `json:"task"`
+	Unblocked []string  `json:"unblocked"`
+	Notes     []event   `json:"notes"`
+	Away      []string  `json:"away"`
+	Unknown   []string  `json:"unknown"`
+	Similar   []taskRow `json:"similar"`
+	Tasks     []taskRow `json:"tasks"`
+}
+
 func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error) {
 	var a struct {
 		Op, ID, Title, Room, After, Contract, Note, To string
@@ -680,17 +693,14 @@ func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error)
 	if a.ID == "" && a.Op != "add" && a.Op != "claim" {
 		return "", fmt.Errorf("%s needs id", or(a.Op, "op"))
 	}
-	var out struct {
-		Task      taskRow  `json:"task"`
-		Unblocked []string `json:"unblocked"`
-		Notes     []event  `json:"notes"`
-		Away      []string `json:"away"`
-		Unknown   []string `json:"unknown"`
-	}
+	var out taskReply
 	// reply describes the task that a call returned, and all that came with it.
 	reply := func() string {
 		s.saw(out.Task)
 		text := out.Task.line(s.project())
+		for _, t := range out.Similar {
+			text += "\nlooks like " + t.line(s.project()) + "; cancel this one if it is the same"
+		}
 		if len(out.Unblocked) > 0 {
 			text += "\nunblocked: " + strings.Join(out.Unblocked, ", ")
 		}
@@ -710,13 +720,7 @@ func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error)
 	get := func() error {
 		return s.c.call(ctx, http.MethodGet, "/api/tasks/get?"+url.Values{"id": {a.ID}}.Encode(), nil, &out)
 	}
-	switch a.Op {
-	case "add":
-		return post("/api/tasks", map[string]any{
-			"thread": or(a.Room, DefaultRoom), "id": a.ID, "title": a.Title, "contract": a.Contract, "depends_on": a.After,
-			"priority": a.Priority, "for": SanitizeName(a.To), "by": s.me(), "project": s.project(), "due": a.Due,
-		})
-	case "claim":
+	claim := func(id string) (string, error) {
 		if a.Lease == 0 && s.c.PID == 0 {
 			a.Lease = remoteLease
 		}
@@ -725,9 +729,45 @@ func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error)
 		defer cancel()
 		ctx = callCtx
 		return post("/api/claim", map[string]any{
-			"task_id": a.ID, "next": a.ID == "", "thread": a.Room, "agent": s.me(), "lease": a.Lease,
+			"task_id": id, "next": id == "", "thread": a.Room, "agent": s.me(), "lease": a.Lease,
 			"project": s.project(), "wait": wait,
 		})
+	}
+	switch a.Op {
+	case "add":
+		if plan := planLines(a.Title); len(plan) > 1 {
+			if a.ID != "" || a.Contract != "" {
+				return "", fmt.Errorf("a plan takes no id or contract")
+			}
+			err := s.c.call(ctx, http.MethodPost, "/api/tasks/plan", map[string]any{
+				"thread": or(a.Room, DefaultRoom), "depends_on": a.After, "priority": a.Priority, "for": SanitizeName(a.To),
+				"by": s.me(), "project": s.project(), "due": a.Due, "tasks": plan,
+			}, &out)
+			if err != nil {
+				return "", err
+			}
+			for _, t := range out.Tasks {
+				s.saw(t)
+			}
+			return formatTasks(out.Tasks, 0, 0, s.project()) + s.unreached(ctx, out.Away, out.Unknown), nil
+		}
+		return post("/api/tasks", map[string]any{
+			"thread": or(a.Room, DefaultRoom), "id": a.ID, "title": a.Title, "contract": a.Contract, "depends_on": a.After,
+			"priority": a.Priority, "for": SanitizeName(a.To), "by": s.me(), "project": s.project(), "due": a.Due,
+		})
+	case "claim":
+		return claim(a.ID)
+	case "next":
+		finished, err := post("/api/done", map[string]any{"task_id": a.ID, "agent": s.me(), "summary": a.Note})
+		if err != nil {
+			return "", err
+		}
+		out = taskReply{}
+		next, err := claim("")
+		if err != nil {
+			next = err.Error()
+		}
+		return finished + "\n" + next, nil
 	case "show":
 		if err := get(); err != nil {
 			return "", err
@@ -758,7 +798,7 @@ func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error)
 		}
 		return a.ID + " " + verb, nil
 	default:
-		return "", fmt.Errorf("op must be add, claim, show, working, done, fail, release, reopen or cancel")
+		return "", fmt.Errorf("op must be add, claim, show, working, done, next, fail, release, reopen or cancel")
 	}
 }
 
@@ -913,7 +953,7 @@ func (s *session) chatSend(ctx context.Context, room string, names []string, mes
 		sent.repeated = sent.repeated && reply.Repeated
 		sent.ids, sent.warnings = append(sent.ids, reply.Event.ID), append(sent.warnings, reply.Warnings...)
 		sent.away, sent.unknown, sent.quiet, sent.asking = reply.Away, reply.Unknown, reply.Quiet, reply.Asking
-		sent.limited, sent.retired = reply.Limited, reply.Retired
+		sent.limited, sent.retired, sent.kept = reply.Limited, reply.Retired, reply.Kept
 	}
 	return sent, nil
 }
@@ -927,11 +967,13 @@ type posted struct {
 	asking   []string
 	limited  map[string]usageLimit
 	retired  []string
-	repeated bool // every part had been posted before
+	kept     string // under which name a note was stored or removed
+	repeated bool   // every part had been posted before
 }
 
 type postReply struct {
 	Repeated bool     `json:"repeated"`
+	Kept     string   `json:"kept"`
 	Event    event    `json:"event"`
 	Warnings []string `json:"warnings"`
 	Away     []string `json:"away"`
@@ -945,7 +987,7 @@ type postReply struct {
 
 func (s *session) post(ctx context.Context, room, content string, once bool) (out postReply, err error) {
 	err = s.c.call(ctx, http.MethodPost, "/api/post", map[string]any{
-		"channel": s.c.Channel, "thread": room, "actor": s.me(), "content": content, "once": once,
+		"channel": s.c.Channel, "thread": room, "actor": s.me(), "content": content, "once": once, "project": s.project(),
 	}, &out)
 	return out, err
 }
@@ -1040,9 +1082,16 @@ func (s *session) unreadNotice(ctx context.Context) string {
 	defer cancel()
 	var out struct {
 		Threads []Unread `json:"threads"`
+		Fresh   bool     `json:"fresh"`
 	}
 	q := url.Values{"agent": {s.me()}, "once": {"1"}}
-	if err := s.c.call(ctx, http.MethodGet, "/api/unread?"+q.Encode(), nil, &out); err != nil || len(out.Threads) == 0 {
+	err := s.c.call(ctx, http.MethodGet, "/api/unread?"+q.Encode(), nil, &out)
+	if out.Fresh {
+		s.mu.Lock()
+		s.notesRead = false // this result brings them again
+		s.mu.Unlock()
+	}
+	if err != nil || len(out.Threads) == 0 {
 		return ""
 	}
 	s.mu.Lock()
