@@ -97,10 +97,13 @@ type Launcher struct {
 	// Supervisor, when set, launches manifest rules itself so their exits can
 	// be supervised and their tasks requeued after a failure.
 	Supervisor *agents.Supervisor
+	// Failed, when set, hears of a started command that ended with an error.
+	Failed func(agent, channel, thread string, err error)
 
-	mu     sync.Mutex
-	last   map[string]time.Time
-	starts map[string][]time.Time // in the past hour
+	mu      sync.Mutex
+	last    map[string]time.Time
+	starts  map[string][]time.Time // in the past hour
+	running map[string]bool
 
 	path string // of the file cfg came from, if it is followed
 	read time.Time
@@ -142,7 +145,7 @@ func (l *Launcher) Starts(name string) bool {
 
 // NewLauncher builds a launcher. dir is the board directory that holds logs.
 func NewLauncher(cfg *Config, registry *agents.Registry, dir string) *Launcher {
-	return &Launcher{cfg: cfg, registry: registry, dir: dir, clock: time.Now, last: map[string]time.Time{}, starts: map[string][]time.Time{}}
+	return &Launcher{cfg: cfg, registry: registry, dir: dir, clock: time.Now, last: map[string]time.Time{}, starts: map[string][]time.Time{}, running: map[string]bool{}}
 }
 
 // Enabled reports whether any wake rule exists.
@@ -173,7 +176,7 @@ func (l *Launcher) Wake(agentName, channel, thread, message string) (bool, error
 	name := normalize(agentName)
 	now := l.clock()
 	l.mu.Lock()
-	if last, seen := l.last[name]; seen && now.Sub(last) < cooldown {
+	if last, seen := l.last[name]; l.running[name] || seen && now.Sub(last) < cooldown {
 		l.mu.Unlock()
 		return false, nil
 	}
@@ -234,9 +237,18 @@ func (l *Launcher) Wake(agentName, channel, thread, message string) (bool, error
 		logFile.Close()
 		return false, fmt.Errorf("wake %s: %w", name, err)
 	}
+	l.mu.Lock()
+	l.running[name] = true
+	l.mu.Unlock()
 	go func() {
-		_ = cmd.Wait()
+		err := cmd.Wait()
 		logFile.Close()
+		l.mu.Lock()
+		delete(l.running, name)
+		l.mu.Unlock()
+		if err != nil && l.Failed != nil {
+			l.Failed(name, channel, thread, err)
+		}
 	}()
 	return true, nil
 }

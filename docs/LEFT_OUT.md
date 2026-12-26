@@ -143,15 +143,20 @@ and `git show 3c2f5a4` have the code.
 
 ## Desktop apps and boards
 
-Read only as far as their introductions: `cline/kanban`, `BloopAI/vibe-kanban`, `generalaction/emdash`,
-`getpaseo/paseo`, `leodavinci1/kanbots`, `nimbalyst/nimbalyst`, `ParadevAI/Paradev`,
-`toby1123yjh/vibe-studio`, `lzhgus/agent-kanban` and `wolfego/agent-messenger`.
+For these, only the code that connects agents was read: `cline/kanban`, `BloopAI/vibe-kanban`,
+`generalaction/emdash`, `getpaseo/paseo`, `leodavinci1/kanbots`, `nimbalyst/nimbalyst`,
+`ParadevAI/Paradev`, `toby1123yjh/vibe-studio`, `lzhgus/agent-kanban` and `wolfego/agent-messenger`.
 
 84. An own window with terminals, diffs, previews and merging for each agent.
 85. Drawing a workflow of agents on a canvas.
 86. A phone app.
 87. Error reports from Sentry as tasks.
 88. A limit on how many tasks may be in progress in each column.
+89. Interrupting an agent in the middle of a turn (Paseo, Nimbalyst). Mail reaches it between steps.
+90. Giving a task to whichever agent has the most of its plan left (agent-kanban).
+91. Tasks marked read-only, for research and review (agent-kanban).
+92. Continuing the same conversation when a closed agent is started again (Multica, kanbots).
+93. Marking a message as an instruction or as information, and sending the latter in batches (Nimbalyst).
 
 ## Not listed
 

@@ -506,6 +506,8 @@ func cmdServe(g global, args []string) int {
 	}
 	go reaper.Run(ctx)
 	go srv.RunGates(ctx)
+	launcher.Failed = srv.WakeFailed
+	go srv.RunWakes(ctx)
 	go store.RunBackups(ctx)
 
 	ui := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

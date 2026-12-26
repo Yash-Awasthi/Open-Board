@@ -271,7 +271,7 @@ func (s *Server) tell(d *db.DB, channel string, t *db.Task, to []string, actor, 
 	// A task that still waits is no reason to start its assignee; startNext is.
 	held := []db.Task{*t}
 	if d.FillWaiting(held) != nil || len(held[0].WaitingOn) == 0 || !slices.Contains(to, t.Assignee) {
-		s.maybeWake(d, channel, t.Thread, mentions, text)
+		s.maybeWake(d, channel, t.Thread, mentions, text, actor)
 	}
 	out["away"], out["unknown"], _ = s.absent(d, mentions)
 }

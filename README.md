@@ -409,7 +409,8 @@ When someone writes to it or gives it a task, the broker runs it once in that fo
 mail, answers and exits. It may use the board; what else it may do without asking is up to that app's
 settings, or to arguments after `--`. Each start costs what the app costs, so there are at most 12 an
 hour (`--per-hour`), and one a minute. An agent that is open is never started twice, and `@all` starts
-nobody. Its output goes to `<board dir>/<channel>/agents/<agent>-wake.log`.
+nobody. Mail that comes while it is open, or too soon after the last start, starts it later if it is
+still unread then. If a start fails, whoever wrote is told. Its output goes to `<board dir>/<channel>/agents/<agent>-wake.log`.
 
 The rules are in `<board dir>/wake.json`, which also takes a `command` of your own with `args`, where
 `{agent}`, `{channel}`, `{thread}` and `{message}` are filled in. Whoever may write to the board writes

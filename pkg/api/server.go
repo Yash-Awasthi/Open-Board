@@ -41,6 +41,7 @@ type Server struct {
 	Store      *Store
 	Channel    string // default channel for requests that name none
 	Wake       *wake.Launcher
+	late       lateWakes
 	Cloud      *cloud.Config
 	Supervisor *agents.Supervisor
 	Connectors *connectors.Manager
@@ -836,7 +837,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	s.maybeWake(d, channel, req.Thread, parsed.Mentions, parsed.Raw)
+	s.maybeWake(d, channel, req.Thread, parsed.Mentions, parsed.Raw, actor)
 	if finished {
 		s.startNext(d, channel, taskID, actor)
 	}
@@ -1567,37 +1568,6 @@ func agentViews(list []db.Agent) []agentView {
 func (s *Server) logf(format string, args ...any) {
 	if s.Log != nil {
 		s.Log.Printf(format, args...)
-	}
-}
-
-// maybeWake starts a listed agent for each mention, unless it is already
-// working. @all is never allowed to spawn every agent.
-func (s *Server) maybeWake(d *db.DB, channel, thread string, mentions []string, message string) {
-	if s.Wake == nil || !s.Wake.Enabled() || len(mentions) == 0 {
-		return
-	}
-	for _, mention := range mentions {
-		if strings.EqualFold(mention, "@all") {
-			continue
-		}
-		name := strings.TrimPrefix(mention, "@")
-		if now, err := d.Standing(name, 0); err == nil && now.Retired {
-			continue
-		}
-		// A session that is open gets its mail itself; a second one would have another name.
-		if agent, err := d.GetAgent(name); err == nil && (agent.State == "working" || agent.PID > 0 && agents.Alive(agent.PID)) {
-			continue
-		}
-		go func(name string) {
-			started, err := s.Wake.Wake(name, channel, thread, message)
-			if err != nil {
-				s.logf("wake %s failed: %v", name, err)
-				return
-			}
-			if started {
-				s.logf("woke %s for %s/%s", name, channel, thread)
-			}
-		}(name)
 	}
 }
 
