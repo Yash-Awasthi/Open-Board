@@ -694,7 +694,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	parsed.Mentions = members(d, parsed.Mentions, actor)
 	retired := follow(d, parsed.Mentions)
 
-	warnings := []string{}
+	warnings, finished := []string{}, false
 	locker := locks.New(d)
 	verb := parsed.Verb
 	taskID := grammar.TaskRef(parsed.Argument)
@@ -757,6 +757,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 			if _, err := d.CompleteTask(taskID, actor, false); err != nil {
 				warnings = append(warnings, friendlyTaskWarning(verb, taskID, err))
 			} else {
+				finished = true
 				releaseTaskLocks(d, taskID)
 			}
 		}
@@ -773,6 +774,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 			if _, err := d.CompleteTask(taskID, actor, true); err != nil {
 				warnings = append(warnings, friendlyTaskWarning(verb, taskID, err))
 			} else {
+				finished = true
 				releaseTaskLocks(d, taskID)
 			}
 		}
@@ -832,6 +834,9 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.maybeWake(d, channel, req.Thread, parsed.Mentions, parsed.Raw)
+	if finished {
+		s.startNext(d, channel, taskID, actor)
+	}
 
 	away, unknown, quiet := s.absent(d, parsed.Mentions)
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -1304,7 +1309,7 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 	s.Broadcast(envelope{Channel: channel, Type: "task.updated", Task: t})
 	out := map[string]any{"task": t}
 	// Best effort: the claim stands without what earlier holders wrote.
-	if notes, err := d.TaskNotes(t, 3); err == nil {
+	if notes, err := d.ClaimNotes(t); err == nil {
 		out["notes"] = notes
 	}
 	writeJSON(w, http.StatusOK, out)
@@ -1429,7 +1434,7 @@ func (s *Server) handleDone(w http.ResponseWriter, r *http.Request) {
 	}
 	s.maybeSnapshot(channel, thread)
 	writeJSON(w, http.StatusOK, map[string]any{"task": t, "event": event, "released_locks": released,
-		"unblocked": unblockedBy(d, req.TaskID)})
+		"unblocked": s.startNext(d, channel, req.TaskID, req.Agent)})
 }
 
 func (s *Server) handleLocks(w http.ResponseWriter, r *http.Request) {

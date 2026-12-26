@@ -126,7 +126,9 @@ func (s *Server) handleIssues(w http.ResponseWriter, r *http.Request) {
 				s.tell(d, channel, &t, []string{holder}, by, "note", fmt.Sprintf("note: @%s the issue of %s was closed; finish or cancel the task", holder, t.ID), map[string]any{})
 				continue
 			}
-			_, err = d.CompleteTask(t.ID, by, true)
+			if _, err = d.CompleteTask(t.ID, by, true); err == nil {
+				s.startNext(d, channel, t.ID, by)
+			}
 		case !have:
 			label := title
 			if !req.Dry {

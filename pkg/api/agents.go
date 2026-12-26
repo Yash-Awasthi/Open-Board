@@ -162,6 +162,7 @@ func (s *Server) finishTask(d *db.DB, channel, agent, taskID string, p *agents.P
 		s.Broadcast(envelope{Channel: channel, Type: "message.posted", Event: ev})
 	}
 	s.notifyPost()
+	s.startNext(d, channel, taskID, agent)
 	s.Broadcast(envelope{Channel: channel, Type: "task.updated", Task: t})
 	s.SendSystem(channel, fmt.Sprintf("supervisor: @%s exited 0; %s done", agent, taskID))
 	if released > 0 {

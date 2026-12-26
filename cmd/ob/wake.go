@@ -25,6 +25,7 @@ const wakesPerHour = 12
 // headless is how to run each app for one prompt, allowed to use the board. What
 // else it may do is up to its own settings.
 var headless = map[string][]string{
+	"antigravity": {"agy", "-p", wakePrompt},
 	"claude-code": {"claude", "-p", wakePrompt, "--allowedTools", "mcp__open-board"},
 	"codex":       {"codex", "exec", "--skip-git-repo-check", wakePrompt},
 	"copilot":     {"copilot", "-p", wakePrompt, "--allow-tool", "open-board"},

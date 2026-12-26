@@ -942,6 +942,35 @@ func (d *DB) TaskNotes(t *Task, limit int) ([]Event, error) {
 	return out, rows.Err()
 }
 
+// ClaimNotes returns what whoever takes a task should know: how each task it
+// waited for ended, then the latest events about the task itself.
+func (d *DB) ClaimNotes(t *Task) ([]Event, error) {
+	var out []Event
+	for _, id := range SplitDeps(t.DependsOn) {
+		if IsGate(id) {
+			continue
+		}
+		before, err := d.GetTask(id)
+		if errors.Is(err, ErrTaskNotFound) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		notes, err := d.TaskNotes(before, 10)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range slices.Backward(notes) {
+			if e.EventType == "done" {
+				out = append(out, e)
+				break
+			}
+		}
+	}
+	own, err := d.TaskNotes(t, 3)
+	return append(out, own...), err
+}
+
 // ReleaseTask puts a task its owner holds back in the queue, for assignee or for
 // anyone when that is empty.
 func (d *DB) ReleaseTask(taskID, agent, assignee string) (*Task, error) {

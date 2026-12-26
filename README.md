@@ -181,7 +181,9 @@ A strong model is dear and a website cannot see your files, so work can be meant
 
 A task `to` `helper` or `web` wakes everyone in that role and goes to the first who claims it; they
 get no other tasks unless named. `chat_send` `to` `web` reaches all of them. So one agent can lead:
-split the work, hand out the small parts, and read back the results.
+split the work, hand out the small parts, and read back the results. When a task is done, whoever the
+next one is for is told, and started if it is closed and `ob wake` is on for it. A claim shows how the
+tasks before it ended, so put in the `done` note what the next one needs.
 
 ### Members
 
@@ -398,7 +400,7 @@ agents cannot report work they do not hold.
 **Start a closed agent.** A CLI agent that is not open can still be reached:
 
 ```bash
-ob wake opencode on --in C:\work\shop    # also claude-code, codex, copilot, crush, gemini
+ob wake opencode on --in C:\work\shop    # also antigravity (its agy), claude-code, codex, copilot, crush, gemini
 ob wake opencode off
 ```
 

@@ -186,6 +186,22 @@ func unblockedBy(d *db.DB, taskID string) []string {
 	return ids
 }
 
+// startNext tells whom the tasks that taskID held up are for, and returns their
+// ids. Whoever finished it hears of them in the answer.
+func (s *Server) startNext(d *db.DB, channel, taskID, by string) []string {
+	ids := unblockedBy(d, taskID)
+	for _, id := range ids {
+		if t, err := d.GetTask(id); err == nil && t.Assignee != "" && t.Assignee != by {
+			s.tell(d, channel, t, []string{t.Assignee}, "board", "note",
+				fmt.Sprintf("note: @%s %s can start now, as %s is done: %s", t.Assignee, id, taskID, t.Title), map[string]any{})
+		}
+	}
+	if len(ids) > 0 {
+		s.notifyPost()
+	}
+	return ids
+}
+
 func assignee(name string) (string, error) {
 	name = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(name), "@")))
 	if name != "" && !validActor(name) {
@@ -210,7 +226,11 @@ func (s *Server) tell(d *db.DB, channel string, t *db.Task, to []string, actor, 
 		return
 	}
 	s.Broadcast(envelope{Channel: channel, Type: "message.posted", Event: event})
-	s.maybeWake(d, channel, t.Thread, mentions, text)
+	// A task that still waits is no reason to start its assignee; startNext is.
+	held := []db.Task{*t}
+	if d.FillWaiting(held) != nil || len(held[0].WaitingOn) == 0 || !slices.Contains(to, t.Assignee) {
+		s.maybeWake(d, channel, t.Thread, mentions, text)
+	}
 	out["away"], out["unknown"], _ = s.absent(d, mentions)
 }
 
@@ -480,7 +500,7 @@ func (s *Server) ReapTasks(channel string) (int64, error) {
 
 // earlierNotes shows a new holder what others wrote about the task.
 func earlierNotes(d *db.DB, t *db.Task) string {
-	notes, err := d.TaskNotes(t, 3)
+	notes, err := d.ClaimNotes(t)
 	if err != nil || len(notes) == 0 {
 		return ""
 	}
