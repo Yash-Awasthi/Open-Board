@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -161,5 +162,95 @@ func TestOpenTasksLeaveOutTheClosedOnes(t *testing.T) {
 	}
 	if recent, err := d.RecentTasks(4); err != nil || recent[3].ID != "c" {
 		t.Fatalf("closed tasks come last: %v, %v", recent, err)
+	}
+}
+
+func TestATaskThatKeepsLosingItsHolderFails(t *testing.T) {
+	s, d := taskBoard(t)
+	add(t, d, db.Task{ID: "x", Title: "x"})
+	lose := func() string {
+		t.Helper()
+		if _, err := d.ClaimTask("x", "cli", 30); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.ExtendLease("x", "cli", time.Now().Add(-time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := s.ReapTasks("default"); err != nil || n != 1 {
+			t.Fatalf("reaped %d, %v", n, err)
+		}
+		got, err := d.GetTask("x")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return got.State
+	}
+	for i := 1; i < db.MaxLost; i++ {
+		if got := lose(); got != db.StateQueued {
+			t.Fatalf("lost %d times: %s", i, got)
+		}
+	}
+	// Handing it back is not losing it.
+	if _, err := d.ClaimTask("x", "cli", 30); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ReleaseTask("x", "cli", ""); err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i < db.MaxLost; i++ {
+		if got := lose(); got != db.StateQueued {
+			t.Fatalf("lost %d times after a release: %s", i, got)
+		}
+	}
+	if got := lose(); got != db.StateFailed {
+		t.Fatalf("the last time: %s", got)
+	}
+	task, _ := d.GetTask("x")
+	notes, err := d.TaskNotes(task, 9)
+	if err != nil || len(notes) != 1 || !strings.Contains(notes[0].Content, "no longer handed out") {
+		t.Fatalf("the room should be told once: %v, %v", notes, err)
+	}
+	if _, err := s.reopen(d, "x", "me", ""); err != nil {
+		t.Fatal(err)
+	}
+	if got := lose(); got != db.StateQueued {
+		t.Fatalf("a reopened task starts over: %s", got)
+	}
+}
+
+func TestAPausedBoardHandsOutNothing(t *testing.T) {
+	s, d := taskBoard(t)
+	add(t, d, db.Task{ID: "held", Title: "x"})
+	add(t, d, db.Task{ID: "free", Title: "x"})
+	if _, err := d.ClaimTask("held", "a", 300); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // pausing twice changes nothing
+		if err := d.SetPaused(true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := d.ClaimTask("free", "b", 300); !errors.Is(err, db.ErrPaused) {
+		t.Fatalf("claim by id: %v", err)
+	}
+	if _, err := d.ClaimTask("held", "a", 300); err != nil {
+		t.Fatalf("its holder goes on: %v", err)
+	}
+	if _, err := s.claimNext(context.Background(), d, nextTask{agent: "b", lease: 300}); err == nil || !strings.Contains(err.Error(), "paused") {
+		t.Fatalf("claim next: %v", err)
+	}
+
+	got := make(chan error, 1)
+	go func() {
+		_, err := s.claimNext(context.Background(), d, nextTask{agent: "b", lease: 300, wait: 8 * time.Second})
+		got <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if err := d.SetPaused(false); err != nil {
+		t.Fatal(err)
+	}
+	s.notifyPost()
+	if err := <-got; err != nil {
+		t.Fatalf("a waiting claim goes on when the board does: %v", err)
 	}
 }

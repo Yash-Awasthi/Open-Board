@@ -77,6 +77,9 @@ that no longer exists, so this file cannot drift.
 | POST   | `/api/agents/terminate`   | `{channel?, agent}`                                             | Stop a running agent.                                                                                                                                                                     |
 | POST   | `/api/tasks/requeue`      | `{channel?, task_id, actor?}`                                   | Return a stuck or abandoned task to `queued`.                                                                                                                                             |
 | POST   | `/api/tasks/release`      | `{channel?, task_id, agent, for?, note?}` | Its holder puts a task back in the queue, for anyone or for one agent, and frees its locks. The note goes to the thread and to the next holder. |
+| POST   | `/api/tasks/reopen`       | `{channel?, task_id, agent, for?, note?}` | Put a done or failed task back in the queue: for one agent, else for whoever did it if they are still here, else for anyone. `409` when it is open. |
+| POST   | `/api/tasks/cancel`       | `{channel?, task_id, agent, note?}` | Close an open task as `failed`, free its locks and tell its holder to stop. |
+| POST   | `/api/pause`              | `{channel?, paused}` | Stop (`true`) or resume (`false`) handing out tasks. A claim is then refused with `409`, or waits when it may. |
 | POST   | `/api/touch`              | `{channel?, session?, host_pid?, paths}` | Asked by the hook before a session changes `paths`: who has them `locked`, or else who is `also` changing them, and `threads` with new mail. Empty for a session that is not on the board. |
 
 ## Examples

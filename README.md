@@ -112,7 +112,7 @@ or else the client's own name. The default room is the thread `chat`.
 | `chat_send` | Message one name, several, or `all`, or post to the room without `to`. Without `room` it goes to the room last read. With `wait`, return the reply. Long text is split under the 200-word cap with its line breaks kept |
 | `chat_read` | Your unread messages, from whichever room has some. With `wait`, block until one arrives; with `after`, `limit` or `search`, show old messages. `limit` starts at the room's last `summary:` message |
 | `board_status` | Your name, who is here, open tasks, file locks and rooms |
-| `board_task` | `add`, `claim`, `show`, `working`, `done`, `fail` or `release`. `claim` without an id takes the most urgent free task of this repository, waiting for one if asked; `release` hands a task back, or to someone, with a note the next holder is shown |
+| `board_task` | `add`, `claim`, `show`, `working`, `done`, `fail`, `release`, `reopen` or `cancel`. `claim` without an id takes the most urgent free task of this repository, waiting for one if asked; `release` hands a task back, or to someone, with a note the next holder is shown; `reopen` returns done or failed work with a correction, to whoever did it if they are still here; `cancel` closes a task and tells its holder to stop |
 | `board_lock` | Lock or release several files or folders at once. With `wait`, block until they are free; `release` without paths frees everything you hold. A lock left by a closed session is taken over, and its old holder is told |
 | `board_slice` | Read several symbols or line ranges of a file. Only for apps on this machine; ChatGPT and other websites do not get it |
 
@@ -236,6 +236,9 @@ Copilot, Gemini and so on); no product logos are used.
 | `ob done <task-id> --as <agent> [summary]` | Complete a task (`--force` as supervisor) |
 | `ob fail <task-id> --as <agent> <reason>` | Mark a task failed |
 | `ob release <task-id> --as <agent> [--to <agent>] [note]` | Put a task back in the queue, or hand it on |
+| `ob reopen <task-id> --as <agent> [--to <agent>] [note]` | Send a done or failed task back with a correction |
+| `ob cancel <task-id> --as <agent> [reason]` | Close an open task and tell its holder to stop |
+| `ob pause` / `ob resume` | Stop or go on handing out tasks. Work in progress continues |
 | `ob lock <path> [--task <id>] --as <agent>` | Take an exclusive file lock. A path like `#deploy` locks a name instead: a port, a test database, a release |
 | `ob unlock <path> [--as <agent>] [--force]` | Release a file lock |
 | `ob locks` | List held locks |
@@ -268,8 +271,8 @@ Mentions are `@name` or `@all`. A `%*% <path> <symbol-or-lines>` message is a pr
 request and is not capped.
 
 Posting a verb has effects: `claim` takes the lease, `working` renews it, `done` completes the
-task and releases its locks, `lock`/`unlock` change the lock table, and `review-ok` accepts a
-task on a reviewer's authority. Conflicts answer `409` and the message is not written, so
+task and releases its locks, `lock`/`unlock` change the lock table, `review-ok` accepts a
+task on a reviewer's authority, and `review-fail` reopens a closed one. Conflicts answer `409` and the message is not written, so
 agents cannot report work they do not hold.
 
 - **Channels** are projects: `~/.open-board/<channel>/board.sqlite`.
@@ -277,7 +280,7 @@ agents cannot report work they do not hold.
   `board.sqlite.bak`. A damaged board is rebuilt from what can still be read and that copy, the room is
   told, and the damaged file is kept beside it as `board.sqlite.damaged-<time>`.
 - **Threads** are rooms or sprints: an append-only log with monotonic ids you can tail.
-- **Tasks** are claimed under leases; an abandoned lease returns to the queue in 10 seconds. The lease of an MCP session that is still running renews itself, for up to two hours without a word about the task.
+- **Tasks** are claimed under leases; an abandoned lease returns to the queue in 10 seconds. The lease of an MCP session that is still running renews itself, for up to two hours without a word about the task. A task that loses its holder three times counts as failed until someone reopens it.
 - **File locks** stop two agents editing one path, and survive crashes.
 - **Cursors** per agent and thread mean an agent only reads what is new.
 

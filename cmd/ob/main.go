@@ -89,8 +89,10 @@ func run(argv []string) int {
 		return cmdDone(g, rest)
 	case "fail":
 		return cmdFail(g, rest)
-	case "release":
-		return cmdRelease(g, rest)
+	case "release", "reopen", "cancel":
+		return cmdHandBack(g, cmd, rest)
+	case "pause", "resume":
+		return cmdPause(g, cmd == "pause", rest)
 	case "lock":
 		return cmdLock(g, rest)
 	case "unlock":
@@ -148,6 +150,9 @@ usage:
   ob done <task-id> --as <agent> [summary...] [--force]
   ob fail <task-id> --as <agent> <reason...>
   ob release <task-id> --as <agent> [--to <agent>] [note...]
+  ob reopen <task-id> --as <agent> [--to <agent>] [note...]   # done or failed, to be worked on again
+  ob cancel <task-id> --as <agent> [reason...]
+  ob pause | resume                           # stop or go on handing out tasks
   ob lock <path>|#<name> [--task <id>] --as <agent>
   ob unlock <path> [--force] [--as <agent>]
   ob locks
@@ -438,6 +443,9 @@ func cmdServe(g global, args []string) int {
 			}
 			for _, task := range requeued {
 				content := fmt.Sprintf("failed: %s %s exited with code %d; task requeued", task.ID, e.Agent, e.Code)
+				if task.State == db.StateFailed {
+					content = fmt.Sprintf("failed: %s %s exited with code %d; it lost its holder %d times and is no longer handed out", task.ID, e.Agent, e.Code, db.MaxLost)
+				}
 				_, _ = d.AppendEvent(ch, task.Thread, "supervisor", "failed", content, nil, "")
 			}
 			if len(requeued) > 0 {
@@ -951,8 +959,9 @@ func cmdFail(g global, args []string) int {
 	return postAs(g, *as, taskThread(newAPIClient(g), pos[0]), "failed: "+pos[0]+" "+strings.Join(pos[1:], " "))
 }
 
-func cmdRelease(g global, args []string) int {
-	fs := newFlags("release")
+// cmdHandBack runs release, reopen and cancel, which differ only on the broker.
+func cmdHandBack(g global, op string, args []string) int {
+	fs := newFlags(op)
 	as := fs.String("as", envOr("OB_ACTOR", ""), "agent name")
 	to := fs.String("to", "", "agent or person to hand it to")
 	pos, ok := parse(fs, args)
@@ -960,12 +969,12 @@ func cmdRelease(g global, args []string) int {
 		return 2
 	}
 	if len(pos) < 1 || *as == "" {
-		return misuse("usage: ob release <task-id> --as <agent> [--to <agent>] [note...]")
+		return misuse("usage: ob " + op + " <task-id> --as <agent> [--to <agent>] [note...]")
 	}
 	var out struct {
 		Task db.Task `json:"task"`
 	}
-	err := newAPIClient(g).do(http.MethodPost, "/api/tasks/release", map[string]any{
+	err := newAPIClient(g).do(http.MethodPost, "/api/tasks/"+op, map[string]any{
 		"channel": g.channel, "task_id": pos[0], "agent": *as, "for": *to, "note": strings.Join(pos[1:], " "),
 	}, &out)
 	if err != nil {
@@ -974,7 +983,28 @@ func cmdRelease(g global, args []string) int {
 	if g.json {
 		return printJSON(out)
 	}
-	fmt.Printf("released %s  %s\n", out.Task.ID, out.Task.Title)
+	past := map[string]string{"release": "released", "reopen": "reopened", "cancel": "cancelled"}[op]
+	if out.Task.Assignee != "" && op != "cancel" {
+		past += " for @" + out.Task.Assignee
+	}
+	fmt.Printf("%s %s  %s\n", past, out.Task.ID, out.Task.Title)
+	return 0
+}
+
+func cmdPause(g global, on bool, args []string) int {
+	if _, ok := parse(newFlags("pause"), args); !ok {
+		return 2
+	}
+	var out struct {
+		Paused bool `json:"paused"`
+	}
+	if err := newAPIClient(g).do(http.MethodPost, "/api/pause", map[string]any{"channel": g.channel, "paused": on}, &out); err != nil {
+		return fail(err)
+	}
+	if g.json {
+		return printJSON(out)
+	}
+	fmt.Println(map[bool]string{true: "paused: no task is handed out until ob resume", false: "resumed"}[out.Paused])
 	return 0
 }
 

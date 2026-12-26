@@ -119,19 +119,19 @@ func toolDefinitions(opts Options, maxWait int) []map[string]any {
 		tool("board_status", "Who is here, open tasks, file locks and rooms.",
 			map[string]any{
 				"room":  str("Only this room's tasks"),
-				"state": str("List tasks in this state: queued, claimed, working, done or failed"),
+				"state": str("Only: queued, claimed, working, done or failed"),
 			}),
-		tool("board_task", "Add, claim, show or update a task. claim without id takes the next free one; release hands it back.",
+		tool("board_task", "Shared tasks. claim without id takes the next free one, release hands it back, reopen returns closed work.",
 			map[string]any{
-				"op":       map[string]any{"type": "string", "enum": []string{"add", "claim", "show", "working", "done", "fail", "release"}},
+				"op":       map[string]any{"type": "string", "enum": []string{"add", "claim", "show", "working", "done", "fail", "release", "reopen", "cancel"}},
 				"id":       str("Task id"),
 				"title":    str("For add"),
 				"room":     room,
 				"after":    str("For add: ids it depends on"),
 				"contract": str("Interface to deliver"),
 				"priority": num("0 urgent to 3, default 2"),
-				"to":       str("Who should do it"),
-				"note":     str("What changed, why it failed, or what is left"),
+				"to":       str("Who does it"),
+				"note":     str("What changed, is left or went wrong"),
 				"wait":     num("For claim: seconds"),
 			}, "op"),
 		tool("board_lock", "Lock files, folders or a #name before use. release frees them; without paths, all yours.",
@@ -589,6 +589,7 @@ func (s *session) status(ctx context.Context, raw json.RawMessage) (string, erro
 		Tasks   []taskRow   `json:"tasks"`
 		More    int         `json:"more"`
 		Closed  int         `json:"closed"`
+		Paused  bool        `json:"paused"`
 		Locks   []lockRow   `json:"locks"`
 		Threads []threadRow `json:"threads"`
 	}
@@ -602,6 +603,9 @@ func (s *session) status(ctx context.Context, raw json.RawMessage) (string, erro
 		}
 	}
 	parts := []string{formatAgents(out.Agents, s.me(), time.Now())}
+	if out.Paused {
+		parts = append(parts, "board paused: no task is handed out")
+	}
 	for _, part := range []string{formatTasks(out.Tasks, out.More, out.Closed, s.project()), s.formatLocks(out.Locks), formatThreads(out.Threads)} {
 		if part != "" {
 			parts = append(parts, part)
@@ -676,8 +680,8 @@ func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error)
 			return "", err
 		}
 		return reply(), nil
-	case "release":
-		return post("/api/tasks/release", map[string]any{
+	case "release", "reopen", "cancel":
+		return post("/api/tasks/"+a.Op, map[string]any{
 			"task_id": a.ID, "agent": s.me(), "for": SanitizeName(a.To), "note": a.Note,
 		})
 	case "done":
@@ -696,7 +700,7 @@ func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error)
 		}
 		return a.ID + " " + verb, nil
 	default:
-		return "", fmt.Errorf("op must be add, claim, show, working, done, fail or release")
+		return "", fmt.Errorf("op must be add, claim, show, working, done, fail, release, reopen or cancel")
 	}
 }
 

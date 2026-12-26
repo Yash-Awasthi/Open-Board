@@ -32,6 +32,8 @@ var (
 	ErrTaskBlocked  = errors.New("task is waiting on a dependency")
 	ErrTaskNotOwned = errors.New("task is not yours")
 	ErrTaskExists   = errors.New("task already exists")
+	ErrTaskState    = errors.New("not possible for this task")
+	ErrPaused       = errors.New("the board is paused: no task is handed out until someone runs ob resume")
 )
 
 // Event is one immutable entry in a channel's log.
@@ -217,11 +219,16 @@ func (d *DB) migrate() error {
 			return err
 		}
 	}
-	if version >= 2 && d.tableExists("tasks") {
+	if version >= 2 && version < 5 && d.tableExists("tasks") {
 		if _, err := tx.Exec(`
 			ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 2;
 			ALTER TABLE tasks ADD COLUMN assignee TEXT NOT NULL DEFAULT '';
 			ALTER TABLE tasks ADD COLUMN project TEXT NOT NULL DEFAULT '';`); err != nil {
+			return err
+		}
+	}
+	if version >= 2 && version < 6 && d.tableExists("tasks") {
+		if _, err := tx.Exec(`ALTER TABLE tasks ADD COLUMN lost INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return err
 		}
 	}
@@ -877,19 +884,94 @@ func (d *DB) TaskNotes(t *Task, limit int) ([]Event, error) {
 // anyone when that is empty.
 func (d *DB) ReleaseTask(taskID, agent, assignee string) (*Task, error) {
 	res, err := d.conn.Exec(`
-		UPDATE tasks SET state = ?, owner = NULL, lease_until = NULL, assignee = ?, updated_at = ?
+		UPDATE tasks SET state = ?, owner = NULL, lease_until = NULL, assignee = ?, updated_at = ?, lost = 0
 		WHERE id = ? AND owner = ? AND state IN (?, ?)
 	`, StateQueued, assignee, nowMS(), taskID, agent, StateClaimed, StateWorking)
 	if err != nil {
 		return nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		if _, err := d.GetTask(taskID); err != nil {
-			return nil, err
-		}
-		return nil, ErrTaskNotOwned
+		return nil, d.notYours(taskID)
 	}
 	return d.GetTask(taskID)
+}
+
+// MaxLost is how many holders may vanish before a task counts as failed: it may
+// be what ends them.
+const MaxLost = 3
+
+// dropTask is the SET clause that takes a task from a holder that vanished. Its
+// one argument is the time.
+var dropTask = fmt.Sprintf(`state = CASE WHEN lost + 1 >= %d THEN 'failed' ELSE 'queued' END,
+	lost = lost + 1, owner = NULL, lease_until = NULL, updated_at = ?`, MaxLost)
+
+// DropTask takes a task from a holder that vanished.
+func (d *DB) DropTask(taskID, agent string) (*Task, error) {
+	res, err := d.conn.Exec(`UPDATE tasks SET `+dropTask+` WHERE id = ? AND owner = ? AND state IN (?, ?)`,
+		nowMS(), taskID, agent, StateClaimed, StateWorking)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, d.notYours(taskID)
+	}
+	return d.GetTask(taskID)
+}
+
+// CancelTask closes an open task as failed. It keeps the owner, who has to be told.
+func (d *DB) CancelTask(taskID string) (*Task, error) {
+	return d.move(taskID, `state = 'failed', lease_until = NULL`, "NOT "+closedTask)
+}
+
+// ReopenTask puts a closed task back in the queue, for assignee or for anyone.
+func (d *DB) ReopenTask(taskID, assignee string) (*Task, error) {
+	return d.move(taskID, `state = 'queued', owner = NULL, lease_until = NULL, lost = 0, assignee = ?`, closedTask, assignee)
+}
+
+func (d *DB) move(taskID, set, when string, args ...any) (*Task, error) {
+	res, err := d.conn.Exec(`UPDATE tasks SET `+set+`, updated_at = ? WHERE id = ? AND `+when, append(args, nowMS(), taskID)...)
+	if err != nil {
+		return nil, err
+	}
+	t, err := d.GetTask(taskID)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, fmt.Errorf("%w: it is %s", ErrTaskState, t.State)
+	}
+	return t, nil
+}
+
+// notYours says why a change that only the holder may make was refused.
+func (d *DB) notYours(taskID string) error {
+	t, err := d.GetTask(taskID)
+	if err != nil {
+		return err
+	}
+	if t.Owner != nil && (t.State == StateClaimed || t.State == StateWorking) {
+		return fmt.Errorf("%w: @%s holds it", ErrTaskNotOwned, *t.Owner)
+	}
+	return fmt.Errorf("%w: it is %s", ErrTaskNotOwned, t.State)
+}
+
+// Paused reports whether the board hands out no tasks.
+func (d *DB) Paused() (bool, error) { return paused(d.conn) }
+
+func paused(q interface {
+	QueryRow(string, ...any) *sql.Row
+}) (on bool, err error) {
+	return on, q.QueryRow(`SELECT EXISTS (SELECT 1 FROM settings WHERE key = 'paused')`).Scan(&on)
+}
+
+// SetPaused stops or resumes handing out tasks. Tasks already held go on.
+func (d *DB) SetPaused(on bool) error {
+	q := `DELETE FROM settings WHERE key = 'paused'`
+	if on {
+		q = `INSERT OR IGNORE INTO settings (key, value) VALUES ('paused', '1')`
+	}
+	_, err := d.conn.Exec(q)
+	return err
 }
 
 // ExpiringTasks lists held tasks whose lease ends before the given time.
@@ -954,6 +1036,14 @@ func (d *DB) ClaimTask(taskID, agent string, leaseSeconds int) (*Task, error) {
 		return nil, fmt.Errorf("%w: it is already done", ErrTaskTaken)
 	}
 
+	if !live {
+		if stop, err := paused(tx); err != nil {
+			return nil, err
+		} else if stop {
+			return nil, ErrPaused
+		}
+	}
+
 	waiting, err := unfinished(tx, dependsOn)
 	if err != nil {
 		return nil, err
@@ -989,7 +1079,7 @@ func (d *DB) RenewTask(taskID, agent string, leaseSeconds int) (*Task, error) {
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return nil, ErrTaskNotOwned
+		return nil, d.notYours(taskID)
 	}
 	return d.GetTask(taskID)
 }
@@ -1010,7 +1100,7 @@ func (d *DB) SetTaskState(taskID, agent, state string) (*Task, error) {
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		return nil, ErrTaskNotOwned
+		return nil, d.notYours(taskID)
 	}
 	if state == StateFailed {
 		if _, err := d.conn.Exec(`UPDATE tasks SET lease_until = NULL WHERE id = ?`, taskID); err != nil {
@@ -1038,29 +1128,26 @@ func (d *DB) CompleteTask(taskID, agent string, force bool) (*Task, error) {
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
-		if _, err := d.GetTask(taskID); err != nil {
-			return nil, err
-		}
-		return nil, ErrTaskNotOwned
+		return nil, d.notYours(taskID)
 	}
 	return d.GetTask(taskID)
 }
 
-// RevertExpiredTasks returns every task whose lease ran out to the queue.
+// RevertExpiredTasks takes every task whose lease ran out from its holder.
 func (d *DB) RevertExpiredTasks() (int64, error) {
 	now := nowMS()
 	res, err := d.conn.Exec(`
-		UPDATE tasks SET state = ?, owner = NULL, lease_until = NULL, updated_at = ?
+		UPDATE tasks SET `+dropTask+`
 		WHERE state IN (?, ?) AND lease_until IS NOT NULL AND lease_until < ?
-	`, StateQueued, now, StateClaimed, StateWorking, now)
+	`, now, StateClaimed, StateWorking, now)
 	if err != nil {
 		return 0, err
 	}
 	return res.RowsAffected()
 }
 
-// RequeueAgentTasks returns every claimed or working task owned by agent to
-// the queue, so work an agent abandoned after a non-zero exit can be retried.
+// RequeueAgentTasks takes every claimed or working task from agent, so work it
+// abandoned after a non-zero exit can be retried.
 func (d *DB) RequeueAgentTasks(agent string) ([]Task, error) {
 	if agent == "" {
 		return nil, nil
@@ -1093,20 +1180,19 @@ func (d *DB) RequeueAgentTasks(agent string) ([]Task, error) {
 	}
 
 	now := nowMS()
-	if _, err := tx.Exec(`
-		UPDATE tasks SET state = ?, owner = NULL, lease_until = NULL, updated_at = ?
-		WHERE owner = ? AND state IN (?, ?)
-	`, StateQueued, now, agent, StateClaimed, StateWorking); err != nil {
+	if _, err := tx.Exec(`UPDATE tasks SET `+dropTask+` WHERE owner = ? AND state IN (?, ?)`,
+		now, agent, StateClaimed, StateWorking); err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	for i := range out {
-		out[i].State = StateQueued
-		out[i].Owner = nil
-		out[i].LeaseUntil = nil
-		out[i].UpdatedAt = msToTime(now)
+		t, err := d.GetTask(out[i].ID)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = *t
 	}
 	return out, nil
 }
@@ -1118,7 +1204,7 @@ func (d *DB) ForceRequeueTask(taskID string) (*Task, error) {
 		return nil, ErrTaskNotFound
 	}
 	res, err := d.conn.Exec(`
-		UPDATE tasks SET state = ?, owner = NULL, lease_until = NULL, updated_at = ?
+		UPDATE tasks SET state = ?, owner = NULL, lease_until = NULL, updated_at = ?, lost = 0
 		WHERE id = ?
 	`, StateQueued, nowMS(), taskID)
 	if err != nil {
@@ -1427,7 +1513,13 @@ CREATE TABLE IF NOT EXISTS tasks (
 	updated_at INTEGER NOT NULL,
 	priority INTEGER NOT NULL DEFAULT 2,
 	assignee TEXT NOT NULL DEFAULT '',
-	project TEXT NOT NULL DEFAULT ''
+	project TEXT NOT NULL DEFAULT '',
+	lost INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS file_locks (

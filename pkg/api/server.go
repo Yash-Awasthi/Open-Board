@@ -157,6 +157,9 @@ func (s *Server) Handler(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/agents/terminate", s.handleAgentTerminate)
 	mux.HandleFunc("/api/tasks/requeue", s.handleTaskRequeue)
 	mux.HandleFunc("/api/tasks/release", s.handleTaskRelease)
+	mux.HandleFunc("/api/tasks/reopen", s.handleTaskReopen)
+	mux.HandleFunc("/api/tasks/cancel", s.handleTaskCancel)
+	mux.HandleFunc("/api/pause", s.handlePause)
 	mux.HandleFunc("/api/join", s.handleJoin)
 	mux.HandleFunc("/api/connectors", s.handleConnectors)
 	mux.HandleFunc("/api/connectors/tools", s.handleConnectorTools)
@@ -259,9 +262,7 @@ func writeBoardErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, db.ErrTaskBlocked):
 		writeErr(w, http.StatusConflict, err.Error())
-	case errors.Is(err, db.ErrTaskNotOwned):
-		writeErr(w, http.StatusConflict, "task is not yours to change")
-	case errors.Is(err, db.ErrTaskExists):
+	case errors.Is(err, db.ErrTaskNotOwned), errors.Is(err, db.ErrTaskState), errors.Is(err, db.ErrPaused), errors.Is(err, db.ErrTaskExists):
 		writeErr(w, http.StatusConflict, err.Error())
 	default:
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -662,7 +663,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	taskID := grammar.TaskRef(parsed.Argument)
 
 	// A verb that changes the board runs again: its effect may have been undone.
-	acts := slices.Contains([]string{"claim", "lock", "unlock", "working", "done", "failed", "review-ok"}, verb)
+	acts := slices.Contains([]string{"claim", "lock", "unlock", "working", "done", "failed", "review-ok", "review-fail"}, verb)
 	if req.Once && !acts {
 		earlier, err := d.SentAlready(req.Thread, actor, parsed.Raw, time.Now().Add(-sendRepeat))
 		if err != nil {
@@ -726,6 +727,14 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 				releaseTaskLocks(d, taskID)
 			}
 		}
+	case "review-fail":
+		if taskID != "" {
+			if t, err := s.reopen(d, taskID, actor, ""); err != nil {
+				warnings = append(warnings, friendlyTaskWarning(verb, taskID, err))
+			} else if to := "@" + t.Assignee; t.Assignee != "" && !slices.Contains(parsed.Mentions, to) {
+				parsed.Mentions = append(parsed.Mentions, to)
+			}
+		}
 	case "unlock":
 		path := strings.Fields(parsed.Argument)
 		if len(path) == 0 {
@@ -786,7 +795,8 @@ func friendlyTaskWarning(verb, taskID string, err error) string {
 	case errors.Is(err, db.ErrTaskNotFound):
 		return fmt.Sprintf("%s: task %s does not exist; the message was posted anyway", verb, taskID)
 	case errors.Is(err, db.ErrTaskNotOwned):
-		return fmt.Sprintf("%s: task %s is not held by you; the message was posted anyway", verb, taskID)
+		why := strings.TrimPrefix(err.Error(), db.ErrTaskNotOwned.Error())
+		return fmt.Sprintf("%s: task %s is not held by you%s; the message was posted anyway", verb, taskID, why)
 	default:
 		return fmt.Sprintf("%s: %v", verb, err)
 	}
@@ -1026,6 +1036,10 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 				writeBoardErr(w, err)
 				return
 			}
+			if out["paused"], err = d.Paused(); err != nil {
+				writeBoardErr(w, err)
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, out)
 	case http.MethodPost:
@@ -1049,7 +1063,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		s.Broadcast(envelope{Channel: channel, Type: "task.updated", Task: t})
 		out := map[string]any{"task": t}
 		if by := strings.TrimSpace(req.By); t.Assignee != "" && by != "" {
-			s.tell(d, channel, t, by, "note", fmt.Sprintf("note: @%s task %s is for you: %s", t.Assignee, t.ID, t.Title), out)
+			s.tell(d, channel, t, t.Assignee, by, "note", fmt.Sprintf("note: @%s task %s is for you: %s", t.Assignee, t.ID, t.Title), out)
 		}
 		s.notifyPost() // someone may be waiting for a task
 		writeJSON(w, http.StatusCreated, out)

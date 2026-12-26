@@ -17,7 +17,7 @@ import (
 var ErrDamaged = errors.New("the board file is damaged")
 
 const (
-	schemaVersion = 5
+	schemaVersion = 6
 	// salvageStep is how many rows are read at a time, and how many ids are tried
 	// one by one where that fails.
 	salvageStep = 500
@@ -25,7 +25,7 @@ const (
 	salvageGiveUp = 100
 )
 
-var tables = []string{"events", "tasks", "file_locks", "agent_cursors", "agents"}
+var tables = []string{"events", "tasks", "file_locks", "agent_cursors", "agents", "settings"}
 
 // Recovery tells what became of a damaged board.
 type Recovery struct {

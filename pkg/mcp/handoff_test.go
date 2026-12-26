@@ -42,6 +42,73 @@ func TestReleasedTaskCarriesItsNotes(t *testing.T) {
 	}
 }
 
+func TestReopenedTaskGoesBackToWhoDidIt(t *testing.T) {
+	ts := realBroker(t)
+	alpha, beta := startAgent(t, ts.URL, "alpha"), startAgent(t, ts.URL, "beta")
+
+	say(alpha, "board_task", map[string]any{"op": "add", "title": "parse"})
+	reopen := map[string]any{"op": "reopen", "id": "chat.T1", "note": "empty input panics"}
+	if got := fails(alpha, "board_task", reopen); !strings.Contains(got, "it is queued") {
+		t.Fatalf("reopening open work: %q", got)
+	}
+	for _, how := range []string{"done", "fail"} {
+		say(beta, "board_task", map[string]any{"op": "claim"})
+		say(beta, "board_task", map[string]any{"op": how, "id": "chat.T1"})
+		if got := say(alpha, "board_task", reopen); got != "chat.T1 queued: parse (for @beta)" {
+			t.Fatalf("reopen after %s: %q", how, got)
+		}
+		if got := say(beta, "chat_read", map[string]any{}); !strings.Contains(got, "chat.T1 reopened for @beta: empty input panics") {
+			t.Fatalf("beta should be told: %q", got)
+		}
+	}
+	if got := say(beta, "board_task", map[string]any{"op": "claim"}); !strings.Contains(got, "empty input panics") {
+		t.Fatalf("the correction comes with the task: %q", got)
+	}
+	say(beta, "board_task", map[string]any{"op": "done", "id": "chat.T1"})
+	say(alpha, "chat_send", map[string]any{"message": "review-fail: chat.T1 still panics"})
+	if got := say(beta, "chat_read", map[string]any{}); !strings.Contains(got, "still panics") {
+		t.Fatalf("the verb should tell beta too: %q", got)
+	}
+	if got := say(alpha, "board_task", map[string]any{"op": "show", "id": "chat.T1"}); !strings.Contains(got, "chat.T1 queued: parse (for @beta)") {
+		t.Fatalf("the verb should reopen: %q", got)
+	}
+	if got := say(beta, "board_task", map[string]any{"op": "claim"}); !strings.Contains(got, "claimed") {
+		t.Fatalf("claim: %q", got)
+	}
+	say(beta, "board_task", map[string]any{"op": "done", "id": "chat.T1"})
+	if got := say(beta, "board_task", map[string]any{"op": "reopen", "id": "chat.T1"}); got != "chat.T1 queued: parse" {
+		t.Fatalf("one's own work is open to all: %q", got)
+	}
+}
+
+func TestCancelledTaskStopsItsHolder(t *testing.T) {
+	ts := realBroker(t)
+	alpha, beta := startAgent(t, ts.URL, "alpha"), startAgent(t, ts.URL, "beta")
+
+	say(alpha, "board_task", map[string]any{"op": "add", "title": "parse"})
+	say(beta, "board_task", map[string]any{"op": "claim"})
+	say(beta, "board_lock", map[string]any{"paths": []string{"x.go"}, "task": "chat.T1"})
+	cancel := map[string]any{"op": "cancel", "id": "chat.T1", "note": "not needed"}
+	if got := say(alpha, "board_task", cancel); !strings.HasPrefix(got, "chat.T1 failed") {
+		t.Fatalf("cancel: %q", got)
+	}
+	if got := say(beta, "chat_read", map[string]any{}); !strings.Contains(got, "@beta stop work on it: not needed") {
+		t.Fatalf("beta should be told: %q", got)
+	}
+	if got := say(alpha, "board_status", map[string]any{}); strings.Contains(got, "locked") {
+		t.Fatalf("a cancelled task keeps no locks: %q", got)
+	}
+	if got := fails(beta, "board_task", map[string]any{"op": "done", "id": "chat.T1"}); !strings.Contains(got, "it is failed") {
+		t.Fatalf("finishing cancelled work: %q", got)
+	}
+	if got := fails(alpha, "board_task", cancel); !strings.Contains(got, "it is failed") {
+		t.Fatalf("cancelling twice: %q", got)
+	}
+	if got := fails(alpha, "board_task", map[string]any{"op": "cancel", "id": "nope"}); !strings.Contains(got, "not found") {
+		t.Fatalf("unknown task: %q", got)
+	}
+}
+
 func TestUrgentTasksComeFirst(t *testing.T) {
 	ts := realBroker(t)
 	a := startAgent(t, ts.URL, "alpha")
