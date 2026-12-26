@@ -1380,8 +1380,8 @@ func cmdInstall(g global, args []string) int {
 		}
 	}
 	if changed > 0 && !*remove {
-		fmt.Printf("\nnext: ob serve             # broker on %s\n", g.server)
-		fmt.Println("      restart the clients above; the board tools appear as board_post, board_tail, board_inbox, ...")
+		fmt.Printf("\nnext: restart the clients above; the broker starts on demand at %s\n", g.server)
+		fmt.Println("      then ask any of them: use chat_who")
 	}
 	for _, r := range results {
 		if r.Failed() {
