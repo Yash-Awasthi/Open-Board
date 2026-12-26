@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Yash-Awasthi/open-board/pkg/db"
@@ -105,6 +106,10 @@ type Result struct {
 	Uploaded  bool   `json:"uploaded"`
 }
 
+// building keeps snapshots started in the same second, which share a file name,
+// from writing over each other.
+var building sync.Mutex
+
 // Snapshot writes a gzipped copy of the channel's database beside it, encrypts
 // that copy with AES-256-GCM, and uploads the encrypted envelope to R2. A dry
 // run stops after the local gzip file, which never leaves the machine.
@@ -122,6 +127,9 @@ func (c Config) Snapshot(ctx context.Context, database *db.DB, channel string, d
 	if err := os.MkdirAll(snapDir, 0o755); err != nil {
 		return Result{}, err
 	}
+	building.Lock()
+	built := sync.OnceFunc(building.Unlock)
+	defer built()
 	stamp := time.Now().UTC().Format("20060102T150405Z")
 	base := fmt.Sprintf("%s-%s.sqlite.gz", sanitize(channel), stamp)
 	localPath := filepath.Join(snapDir, base)
@@ -202,6 +210,7 @@ func (c Config) Snapshot(ctx context.Context, database *db.DB, channel string, d
 	res.SHA256 = hex.EncodeToString(sum[:])
 	res.Encrypted = true
 
+	built()
 	if err := c.Upload(ctx, key, sealed); err != nil {
 		return res, err
 	}
