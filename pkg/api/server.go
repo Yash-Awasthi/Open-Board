@@ -781,10 +781,14 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 		wait = min(n, 300)
 	}
 	deadline := time.Now().Add(time.Duration(wait) * time.Second)
+	// max_bytes bounds one read so a client that truncates long results cannot
+	// lose mail: what does not fit stays unread.
+	maxBytes, _ := strconv.Atoi(q.Get("max_bytes"))
 
 	var (
 		cursor, next int64
 		events       []db.Event
+		more         bool
 	)
 	for {
 		// Take the signal before reading so a post between read and wait is not missed.
@@ -802,14 +806,21 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 		}
 		next = cursor
 		events = events[:0]
+		size := 0
+		more = len(raw) == 100
 		for _, e := range raw {
+			own := others && strings.EqualFold(e.ActorID, agent)
+			if !own {
+				size += len(e.Content)
+				if maxBytes > 0 && size > maxBytes && len(events) > 0 {
+					more = true
+					break
+				}
+				events = append(events, e)
+			}
 			if e.ID > next {
 				next = e.ID
 			}
-			if others && strings.EqualFold(e.ActorID, agent) {
-				continue
-			}
-			events = append(events, e)
 		}
 		remaining := time.Until(deadline)
 		if len(events) > 0 || remaining <= 0 {
@@ -847,6 +858,7 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 		"events": events,
 		"cursor": next,
 		"unread": len(events),
+		"more":   more,
 	})
 }
 

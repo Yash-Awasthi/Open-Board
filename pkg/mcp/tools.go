@@ -22,6 +22,13 @@ const (
 	maxWait     = 290 // seconds; the broker caps a single long-poll at 300
 )
 
+// maxReadBytes keeps one inbox read under the clients' result limits.
+const maxReadBytes = 12000
+
+const moreUnread = "\n(more unread; call again)"
+
+var quoteLines = strings.NewReplacer("\r\n", "\n> ", "\n", "\n> ", "\r", "\n> ", "\u2028", "\n> ", "\u2029", "\n> ")
+
 func toolDefinitions(opts Options) []map[string]any {
 	tool := func(name, description string, readOnly bool, props map[string]any, required ...string) map[string]any {
 		if required == nil {
@@ -214,12 +221,15 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 			return "", err
 		}
 		room := or(a.Room, DefaultRoom)
-		events, err := s.wait(ctx, room, s.waitSeconds(a.Timeout))
+		events, more, err := s.wait(ctx, room, s.waitSeconds(a.Timeout))
 		if err != nil {
 			return "", err
 		}
 		if len(events) == 0 {
 			return fmt.Sprintf("no new messages for @%s in %s", me, room), nil
+		}
+		if more {
+			return formatEvents(events) + moreUnread, nil
 		}
 		return formatEvents(events), nil
 	case "chat_ask":
@@ -245,7 +255,7 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 			if left <= 0 {
 				break
 			}
-			events, err := s.wait(ctx, room, left)
+			events, _, err := s.wait(ctx, room, left)
 			if err != nil {
 				if len(got) > 0 {
 					break
@@ -312,6 +322,7 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 		q.Set("agent", or(a.Agent, me))
 		q.Set("thread", a.Thread)
 		q.Set("peek", fmt.Sprint(a.Peek))
+		q.Set("max_bytes", fmt.Sprint(maxReadBytes))
 		return render(formatInbox, http.MethodGet, "/api/inbox", nil)
 	case "board_threads":
 		return render(formatThreads, http.MethodGet, "/api/threads", nil)
@@ -513,8 +524,9 @@ func splitWords(text string, max int) []string {
 }
 
 // wait long-polls the inbox for messages from others, in slices the broker accepts.
-func (s *session) wait(ctx context.Context, room string, seconds int) ([]event, error) {
+func (s *session) wait(ctx context.Context, room string, seconds int) ([]event, bool, error) {
 	q := url.Values{}
+	q.Set("max_bytes", fmt.Sprint(maxReadBytes))
 	q.Set("agent", s.me())
 	q.Set("thread", room)
 	q.Set("others", "1")
@@ -523,11 +535,27 @@ func (s *session) wait(ctx context.Context, room string, seconds int) ([]event, 
 	defer cancel()
 	var out struct {
 		Events []event `json:"events"`
+		More   bool    `json:"more"`
 	}
 	if err := s.c.call(callCtx, http.MethodGet, "/api/inbox?"+q.Encode(), nil, &out); err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	return out.Events, nil
+	return out.Events, out.More, nil
+}
+
+// unreadNotice tells a busy agent about mail without it having to check. It
+// carries a count only, never message text.
+func (s *session) unreadNotice(ctx context.Context) string {
+	q := url.Values{"agent": {s.me()}, "thread": {DefaultRoom}, "others": {"1"}, "peek": {"1"}}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	var out struct {
+		Events []event `json:"events"`
+	}
+	if err := s.c.call(ctx, http.MethodGet, "/api/inbox?"+q.Encode(), nil, &out); err != nil || len(out.Events) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("\n---\nUnread: %d in %s. Call chat_wait to read.", len(out.Events), DefaultRoom)
 }
 
 func (s *session) waitSeconds(v float64) int {
@@ -558,7 +586,9 @@ func formatEvents(events []event) string {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
-		fmt.Fprintf(&b, "[#%d %s @%s] %s", e.ID, e.CreatedAt.Local().Format("15:04:05"), e.ActorID, e.Content)
+		// Continuation lines are quoted so a message cannot forge a header line.
+		content := quoteLines.Replace(e.Content)
+		fmt.Fprintf(&b, "[#%d %s @%s] %s", e.ID, e.CreatedAt.Local().Format("15:04:05"), e.ActorID, content)
 	}
 	return b.String()
 }
