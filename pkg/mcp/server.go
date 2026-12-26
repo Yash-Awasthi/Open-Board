@@ -166,6 +166,7 @@ type session struct {
 	// maxWait is the longest block this client is told it can ask for.
 	maxWait  int
 	inflight map[string]context.CancelFunc
+	turns    map[*turn]bool
 
 	joinOnce    sync.Once // for clients that never initialize
 	projectOnce sync.Once
@@ -173,7 +174,7 @@ type session struct {
 }
 
 func newSession(c *Client, opts Options) *session {
-	s := &session{c: c, opts: opts, maxWait: defaultWait, inflight: map[string]context.CancelFunc{}}
+	s := &session{c: c, opts: opts, maxWait: defaultWait, inflight: map[string]context.CancelFunc{}, turns: map[*turn]bool{}}
 	if c != nil {
 		s.agent = c.Agent
 	}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -315,12 +316,22 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 
 	deadline := time.Now().Add(time.Duration(clampWait(a.Wait)) * time.Second)
 	var got []event
+	turn := s.beginTurn(ctx, room)
+	defer s.endTurn(turn)
 	for {
 		left := int(math.Ceil(time.Until(deadline).Seconds()))
 		if left <= 0 {
 			break
 		}
-		events, _, more, err := s.wait(ctx, room, left)
+		events, _, more, err := s.waitTurn(ctx, turn, left)
+		if errors.Is(err, errTakenOver) {
+			// The newer call shows the rest.
+			got = append(got, slices.DeleteFunc(slices.Clone(events), func(e event) bool { return !replied([]event{e}, names) })...)
+			if len(got) == 0 {
+				return sent + "; " + err.Error(), nil
+			}
+			break
+		}
 		if err != nil {
 			if len(got) > 0 {
 				break
@@ -343,6 +354,9 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 	}
 	if len(got) == 0 {
 		return sent + "; no reply yet", nil
+	}
+	if replied(got, names) {
+		return formatEvents(got), nil
 	}
 	return formatEvents(got) + "\n(no reply from @" + strings.Join(names, ", @") + " yet)", nil
 }
@@ -376,7 +390,18 @@ func (s *session) read(ctx context.Context, raw json.RawMessage) (string, error)
 	if a.After > 0 || a.Limit > 0 {
 		return s.history(ctx, or(a.Room, s.lastRoom()), a.After, a.Limit)
 	}
-	events, room, more, err := s.wait(ctx, strings.TrimSpace(a.Room), clampWait(a.Wait))
+	wait := s.wait
+	if a.Wait > 0 {
+		turn := s.beginTurn(ctx, strings.TrimSpace(a.Room))
+		defer s.endTurn(turn)
+		wait = func(ctx context.Context, _ string, seconds int) ([]event, string, bool, error) {
+			return s.waitTurn(ctx, turn, seconds)
+		}
+	}
+	events, room, more, err := wait(ctx, strings.TrimSpace(a.Room), clampWait(a.Wait))
+	if errors.Is(err, errTakenOver) {
+		return "no new messages; " + err.Error(), nil
+	}
 	if err != nil {
 		return "", err
 	}
