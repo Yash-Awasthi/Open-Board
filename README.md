@@ -114,7 +114,7 @@ or else the client's own name. The default room is the thread `chat`.
 | `board_status` | Your name, who is here, open tasks, file locks and rooms |
 | `board_task` | `add`, `claim`, `working`, `done` or `fail`. `claim` without an id takes the oldest free task |
 | `board_lock` | Lock or release several files at once |
-| `board_slice` | Read several symbols or line ranges of a file |
+| `board_slice` | Read several symbols or line ranges of a file. Only for apps on this machine; ChatGPT and other websites do not get it |
 
 `board_connectors` and `board_connector_call` are listed only when a connector is configured. The
 tools advertise waits of up to 290 s in Claude Code and Codex and 50 s elsewhere; set `OB_WAIT` to

@@ -158,6 +158,9 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 	case "board_lock":
 		return s.lock(ctx, raw)
 	case "board_slice":
+		if s.opts.Remote {
+			return "", fmt.Errorf("board_slice works only for apps on the board's own machine")
+		}
 		var a struct{ Path, Target string }
 		if err := decode(raw, &a); err != nil {
 			return "", err

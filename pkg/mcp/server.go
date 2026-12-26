@@ -142,6 +142,9 @@ type Options struct {
 	Approval *Approval
 	// ReadOnly refuses every write outright, before the approval step.
 	ReadOnly bool
+	// Remote marks clients that are not on this machine, such as websites
+	// behind a tunnel. They cannot read its files.
+	Remote bool
 }
 
 // session is one MCP connection: its identity and in-flight calls.
@@ -276,6 +279,9 @@ func (s *session) tools(ctx context.Context) []map[string]any {
 	s.mu.Lock()
 	all := toolDefinitions(s.opts, s.maxWait)
 	s.mu.Unlock()
+	if s.opts.Remote {
+		all = slices.DeleteFunc(all, func(t map[string]any) bool { return t["name"] == "board_slice" })
+	}
 	if s.c == nil {
 		return all
 	}

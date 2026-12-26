@@ -503,11 +503,7 @@ func cmdServe(g global, args []string) int {
 			return fail(err)
 		}
 		mux := http.NewServeMux()
-		public := &mcp.HTTPHandler{BaseURL: "http://" + addr, Channel: *channel, Token: token,
-			Options: mcp.Options{ReadOnly: *publicReadOnly}}
-		if *publicApprove {
-			public.Options.Approval = mcp.NewApproval(5 * time.Minute)
-		}
+		public := publicMCP("http://"+addr, *channel, token, *publicReadOnly, *publicApprove)
 		mux.Handle("/mcp", public)
 		mux.Handle("/mcp/", public)
 		publicSrv = &http.Server{
@@ -1208,6 +1204,16 @@ func cmdSync(g global, args []string) int {
 		fmt.Println("uploaded  no (dry run; set CLOUDFLARE_R2_* and OPEN_BOARD_SNAPSHOT_PASSPHRASE to upload)")
 	}
 	return 0
+}
+
+// publicMCP is the handler websites reach through a tunnel.
+func publicMCP(base, channel, token string, readOnly, approve bool) *mcp.HTTPHandler {
+	h := &mcp.HTTPHandler{BaseURL: base, Channel: channel, Token: token,
+		Options: mcp.Options{ReadOnly: readOnly, Remote: true}}
+	if approve {
+		h.Options.Approval = mcp.NewApproval(5 * time.Minute)
+	}
+	return h
 }
 
 // publicToken returns the explicit token, else the one saved in <dir>/mcp-token,
