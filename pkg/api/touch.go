@@ -110,6 +110,9 @@ func (s *Server) handleTouch(w http.ResponseWriter, r *http.Request) {
 		LocksOnly bool `json:"locks_only"`
 		// App is the client's name, if its hooks run in a process of their own.
 		App string `json:"app"`
+		// Heavy says that a build or a test suite is about to start.
+		Heavy bool   `json:"heavy"`
+		Limit *Limit `json:"limit"`
 	}
 	if !decodeBody(w, r, &req) {
 		return
@@ -142,6 +145,9 @@ func (s *Server) handleTouch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if req.Limit != nil {
+		s.limits.set(channel+"/"+self, *req.Limit)
+	}
 	held, err := d.ListLocks()
 	if err != nil {
 		writeBoardErr(w, err)
@@ -175,6 +181,10 @@ func (s *Server) handleTouch(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		out["also"] = also
+		if req.Heavy && len(running) > 1 {
+			_, told := s.queueTold.LoadOrStore(channel+"/"+self, true)
+			out["queue"] = !told
+		}
 	}
 	asks := req.Asking
 	if !req.Quiet && !req.LocksOnly {

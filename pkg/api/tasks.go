@@ -82,7 +82,7 @@ func (s *Server) gaveUp(d *db.DB, t *db.Task) {
 		return
 	}
 	text := fmt.Sprintf("failed: %s lost its holder %d times and is no longer handed out; reopen it to try again", t.ID, db.MaxLost)
-	s.tell(d, t.Channel, t, t.Assignee, "board", "failed", text, map[string]any{})
+	s.tell(d, t.Channel, t, []string{t.Assignee}, "board", "failed", text, map[string]any{})
 	s.Broadcast(envelope{Channel: t.Channel, Type: "task.updated", Task: t})
 }
 
@@ -103,7 +103,7 @@ func (s *Server) claim(d *db.DB, taskID, agent string, lease int) (*db.Task, err
 		return nil, err
 	}
 	if old := before.Owner; before.Offered != "" && t.Offered == "" && old != nil && *old != agent {
-		s.tell(d, t.Channel, t, *old, agent, "note", fmt.Sprintf("note: @%s I took over %s", *old, t.ID), map[string]any{})
+		s.tell(d, t.Channel, t, []string{*old}, agent, "note", fmt.Sprintf("note: @%s I took over %s", *old, t.ID), map[string]any{})
 	}
 	return t, nil
 }
@@ -189,10 +189,12 @@ func assignee(name string) (string, error) {
 
 // tell posts text about t to its room, wakes to, and adds to out whether they
 // can read it now.
-func (s *Server) tell(d *db.DB, channel string, t *db.Task, to, actor, verb, text string, out map[string]any) {
+func (s *Server) tell(d *db.DB, channel string, t *db.Task, to []string, actor, verb, text string, out map[string]any) {
 	var mentions []string
-	if to != "" {
-		mentions = []string{"@" + to}
+	for _, name := range to {
+		if name != "" {
+			mentions = append(mentions, "@"+name)
+		}
 	}
 	event, err := d.AppendEvent(channel, t.Thread, actor, verb, text, mentions, "")
 	if err != nil {
@@ -282,7 +284,7 @@ func (s *Server) changed(w http.ResponseWriter, d *db.DB, channel string, t *db.
 		text += ": " + note
 	}
 	out := map[string]any{"task": t}
-	s.tell(d, channel, t, to, req.Agent, verb, text, out)
+	s.tell(d, channel, t, []string{to}, req.Agent, verb, text, out)
 	s.notifyPost()
 	s.Broadcast(envelope{Channel: channel, Type: "task.updated", Task: t})
 	writeJSON(w, http.StatusOK, out)
@@ -397,6 +399,25 @@ const leaseMargin = 3 * tasks.ReapInterval
 // about it before the task goes back.
 var longestSilence = 2 * time.Hour
 
+// remindOverdue tells the holder and the author of a task, once, that it takes
+// longer than planned. Neither may notice: one works on, the other waits.
+func (s *Server) remindOverdue(d *db.DB, now time.Time) error {
+	late, err := d.TakeOverdue(now)
+	for _, t := range late {
+		text := fmt.Sprintf("help: %s is overdue. @%s say how it stands, or release it", t.ID, *t.Owner)
+		to := []string{*t.Owner}
+		if a := strings.ToLower(t.Author); a != "" && a != *t.Owner {
+			text += ". @" + a + " asked for it"
+			to = append(to, a)
+		}
+		s.tell(d, t.Channel, &t, to, "board", "help", text, map[string]any{})
+	}
+	if len(late) > 0 {
+		s.notifyPost()
+	}
+	return err
+}
+
 // ReapTasks returns abandoned tasks to the queue. A lease only guesses that its
 // holder died, so one whose session is still running is renewed.
 func (s *Server) ReapTasks(channel string) (int64, error) {
@@ -405,6 +426,9 @@ func (s *Server) ReapTasks(channel string) (int64, error) {
 		return 0, err
 	}
 	now := time.Now()
+	if err := s.remindOverdue(d, now); err != nil {
+		return 0, err
+	}
 	expiring, err := d.ExpiringTasks(now.Add(leaseMargin))
 	if err != nil || len(expiring) == 0 {
 		return 0, err

@@ -31,6 +31,44 @@ type agentRow struct {
 	Asking   bool      `json:"asking"`
 
 	UnreadSince time.Time `json:"unread_since"`
+
+	Limit *usageLimit `json:"limit"`
+}
+
+type usageLimit struct {
+	Name   string    `json:"name"`
+	Used   int       `json:"used"`
+	Resets time.Time `json:"resets"`
+}
+
+func (l usageLimit) String() string {
+	at := l.Resets.Local()
+	layout := "15:04"
+	if time.Until(at) > 20*time.Hour {
+		layout = "01-02 15:04"
+	}
+	return fmt.Sprintf("%d%% of its %s limit, until %s", l.Used, quote(l.Name), at.Format(layout))
+}
+
+// runRow is a build or test suite that has its share of the machine or waits for it.
+type runRow struct {
+	Label   string `json:"label"`
+	Folder  string `json:"folder"`
+	Cores   int    `json:"cores"`
+	Waiting bool   `json:"waiting"`
+	Seconds int    `json:"seconds"`
+}
+
+func formatRuns(runs []runRow) string {
+	lines := make([]string, len(runs))
+	for i, r := range runs {
+		state := fmt.Sprintf("running (cores: %d)", r.Cores)
+		if r.Waiting {
+			state = "waiting for cores"
+		}
+		lines[i] = fmt.Sprintf("%s %s for %s in %s", quote(r.Label), state, shortAge(time.Duration(r.Seconds)*time.Second), quote(r.Folder))
+	}
+	return strings.Join(lines, "\n")
 }
 
 // here reports whether the agent is running, or was seen lately if that is all
@@ -56,6 +94,7 @@ type taskRow struct {
 	WaitingOn  []string   `json:"waiting_on"`
 	Offered    string     `json:"offered"`
 	Version    int64      `json:"version"`
+	DueAt      *time.Time `json:"due_at"`
 }
 
 type lockRow struct {
@@ -81,6 +120,11 @@ func (t taskRow) line(here string) string {
 	}
 	if t.LeaseUntil != nil && open {
 		s += " until " + t.LeaseUntil.Local().Format("15:04")
+	}
+	if t.DueAt != nil && (t.State == "claimed" || t.State == "working") {
+		if s += " due " + t.DueAt.Local().Format("15:04"); t.DueAt.Before(time.Now()) {
+			s += " OVERDUE"
+		}
 	}
 	s += ": " + quote(t.Title)
 	if len(t.WaitingOn) > 0 {
@@ -120,6 +164,9 @@ func formatAgents(agents []agentRow, me string, now time.Time) string {
 		}
 		if a.Asking {
 			line += ", waiting for its user"
+		}
+		if a.Limit != nil {
+			line += ", has used " + a.Limit.String()
 		}
 		if a.Folder != "" {
 			line += ", in " + quote(a.Folder)

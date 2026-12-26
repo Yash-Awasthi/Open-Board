@@ -254,3 +254,38 @@ func TestAPausedBoardHandsOutNothing(t *testing.T) {
 		t.Fatalf("a waiting claim goes on when the board does: %v", err)
 	}
 }
+
+func TestAnOverdueTaskIsReportedToBothSides(t *testing.T) {
+	s, d := taskBoard(t)
+	add(t, d, db.Task{ID: "T1", Title: "x", Author: "Lead", Due: 10})
+	add(t, d, db.Task{ID: "T2", Title: "own", Author: "amy", Due: 10})
+	for _, id := range []string{"T1", "T2"} {
+		if _, err := d.ClaimTask(id, "amy", 7200); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for range 2 {
+		if err := s.remindOverdue(d, time.Now().Add(11*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mail, err := d.Mentioned("lead", "s", 0, 10)
+	if err != nil || len(mail) != 1 || !strings.Contains(mail[0].Content, "T1 is overdue") {
+		t.Fatalf("author: %+v %v", mail, err)
+	}
+	if mail, err = d.Mentioned("amy", "s", 0, 10); err != nil || len(mail) != 2 || strings.Contains(mail[1].Content+mail[0].Content, "@amy asked") {
+		t.Fatalf("holder: %+v %v", mail, err)
+	}
+}
+
+func TestLimitsEndWhenTheyReset(t *testing.T) {
+	var l limits
+	now := time.Now()
+	l.set("default/codex", Limit{Name: "5-hour", Used: 91, Resets: now.Add(time.Hour)})
+	if got := l.among("default", []string{"@codex", "@amy"}, now); len(got) != 1 || got["codex"].Used != 91 {
+		t.Fatal(got)
+	}
+	if l.of("default/codex", now.Add(2*time.Hour)) != nil || l.of("other/codex", now) != nil {
+		t.Fatal("a limit outlived its window or its channel")
+	}
+}

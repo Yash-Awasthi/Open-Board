@@ -23,6 +23,7 @@ import (
 	"github.com/Yash-Awasthi/open-board/pkg/db"
 	"github.com/Yash-Awasthi/open-board/pkg/grammar"
 	"github.com/Yash-Awasthi/open-board/pkg/locks"
+	"github.com/Yash-Awasthi/open-board/pkg/station"
 	"github.com/Yash-Awasthi/open-board/pkg/tasks"
 	"github.com/Yash-Awasthi/open-board/pkg/wake"
 )
@@ -43,6 +44,7 @@ type Server struct {
 	Cloud      *cloud.Config
 	Supervisor *agents.Supervisor
 	Connectors *connectors.Manager
+	Station    *station.Station
 	Log        Logger
 	// MCP, when set, serves Streamable HTTP MCP at /mcp.
 	MCP http.Handler
@@ -58,6 +60,9 @@ type Server struct {
 
 	notices notices
 	asking  asking
+	limits  limits
+
+	queueTold sync.Map // agents, by channel/agent, that know of "ob run"
 }
 
 // postSignal returns a channel that closes on the next post.
@@ -87,6 +92,7 @@ func NewServer(store *Store, defaultChannel string) *Server {
 	return &Server{
 		Store:   store,
 		Channel: defaultChannel,
+		Station: station.Local(),
 		clients: map[chan string]struct{}{},
 		now:     time.Now,
 	}
@@ -162,6 +168,7 @@ func (s *Server) Handler(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/tasks/cancel", s.handleTaskCancel)
 	mux.HandleFunc("/api/pause", s.handlePause)
 	mux.HandleFunc("/api/receipts", s.handleReceipts)
+	mux.HandleFunc("/api/run", s.handleRun)
 	mux.HandleFunc("/api/join", s.handleJoin)
 	mux.HandleFunc("/api/connectors", s.handleConnectors)
 	mux.HandleFunc("/api/connectors/tools", s.handleConnectorTools)
@@ -676,7 +683,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 			away, unknown, quiet := s.absent(d, parsed.Mentions)
 			writeJSON(w, http.StatusOK, map[string]any{
 				"event": earlier, "warnings": warnings, "away": away, "unknown": unknown, "quiet": quiet, "repeated": true,
-				"asking": s.askingAmong(channel, parsed.Mentions),
+				"asking": s.askingAmong(channel, parsed.Mentions), "limited": s.limits.among(channel, parsed.Mentions, time.Now()),
 			})
 			return
 		}
@@ -790,7 +797,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	away, unknown, quiet := s.absent(d, parsed.Mentions)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"event": event, "warnings": warnings, "away": away, "unknown": unknown, "quiet": quiet,
-		"asking": s.askingAmong(channel, parsed.Mentions),
+		"asking": s.askingAmong(channel, parsed.Mentions), "limited": s.limits.among(channel, parsed.Mentions, time.Now()),
 	})
 }
 
@@ -809,6 +816,10 @@ func friendlyTaskWarning(verb, taskID string, err error) string {
 func releaseTaskLocks(d *db.DB, taskID string) {
 	_, _ = d.ReleaseLocksForTask(taskID)
 }
+
+// readSettle lets a burst, such as a long message sent in parts, arrive as one
+// read instead of costing the reader a turn for each.
+var readSettle = 250 * time.Millisecond
 
 func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
@@ -849,6 +860,7 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 		cursor, next int64
 		events       []db.Event
 		more         bool
+		blocked      bool // it had to wait for this mail
 	)
 	for {
 		// Take the signal before reading so a post between read and wait is not missed.
@@ -889,9 +901,22 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		remaining := time.Until(deadline)
-		if len(events) > 0 || remaining <= 0 {
+		if len(events) == 0 && remaining <= 0 {
 			break
 		}
+		if len(events) > 0 {
+			if !blocked || more {
+				break
+			}
+			blocked = false
+			select {
+			case <-time.After(readSettle):
+			case <-r.Context().Done():
+				return
+			}
+			continue
+		}
+		blocked = true
 		if !peek && next > cursor {
 			// Only own messages arrived; skip past them so they are not re-read.
 			if err := d.SetCursor(agent, thread, next); err != nil {
@@ -1006,6 +1031,8 @@ type taskRequest struct {
 	For     string `json:"for"`
 	By      string `json:"by"`
 	Project string `json:"project"`
+	// Due is how many minutes the work may take once claimed.
+	Due int `json:"due"`
 }
 
 func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
@@ -1067,7 +1094,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 		s.Broadcast(envelope{Channel: channel, Type: "task.updated", Task: t})
 		out := map[string]any{"task": t}
 		if by := strings.TrimSpace(req.By); t.Assignee != "" && by != "" {
-			s.tell(d, channel, t, t.Assignee, by, "note", fmt.Sprintf("note: @%s task %s is for you: %s", t.Assignee, t.ID, t.Title), out)
+			s.tell(d, channel, t, []string{t.Assignee}, by, "note", fmt.Sprintf("note: @%s task %s is for you: %s", t.Assignee, t.ID, t.Title), out)
 		}
 		s.notifyPost() // someone may be waiting for a task
 		writeJSON(w, http.StatusCreated, out)
@@ -1093,7 +1120,7 @@ func (s *Server) createTask(d *db.DB, channel string, req taskRequest) (*db.Task
 	}
 	task := db.Task{ID: strings.TrimSpace(req.ID), Channel: channel, Thread: req.Thread, Title: req.Title,
 		ContractInterface: req.Contract, RequiredCaps: req.Caps, DependsOn: strings.Join(depends, ","),
-		Priority: db.DefaultPriority, Project: strings.TrimSpace(req.Project)}
+		Priority: db.DefaultPriority, Project: strings.TrimSpace(req.Project), Author: strings.TrimSpace(req.By), Due: max(0, req.Due)}
 	if req.Priority != nil {
 		if task.Priority = *req.Priority; task.Priority < 0 || task.Priority > 3 {
 			return nil, badRequest("priority runs from 0, the most urgent, to 3")
@@ -1438,6 +1465,8 @@ type agentView struct {
 	Editing string `json:"editing,omitempty"`
 	// Asking means it waits for its user to answer a question.
 	Asking bool `json:"asking,omitempty"`
+	// Limit is the usage limit it has nearly reached.
+	Limit *Limit `json:"limit,omitempty"`
 }
 
 func agentViews(list []db.Agent) []agentView {
@@ -1541,6 +1570,7 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 		s.mu.Unlock()
 		editing := s.edits.latest(channel, time.Now())
 		for i, v := range views {
+			views[i].Limit = s.limits.of(channel+"/"+v.Name, time.Now())
 			if v.Alive == nil || !*v.Alive {
 				continue
 			}
@@ -1550,7 +1580,7 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 				views[i].UnreadSince = &since
 			}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"agents": views, "running": processViews(s.Supervisor)})
+		writeJSON(w, http.StatusOK, map[string]any{"agents": views, "running": processViews(s.Supervisor), "runs": s.Station.List()})
 	case http.MethodPost:
 		var req struct {
 			Name string `json:"name"`

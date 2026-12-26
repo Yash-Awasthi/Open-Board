@@ -74,6 +74,11 @@ type Task struct {
 	Offered string `json:"offered,omitempty"`
 	// Version grows when the task changes hands, opens, closes or is redefined.
 	Version int64 `json:"version"`
+	// Author asked for it.
+	Author string `json:"author,omitempty"`
+	// Due is how many minutes the work may take once claimed, and DueAt when that ends.
+	Due   int        `json:"due,omitempty"`
+	DueAt *time.Time `json:"due_at,omitempty"`
 	// WaitingOn lists the unfinished tasks a queued one depends on; see FillWaiting.
 	WaitingOn []string `json:"waiting_on,omitempty"`
 }
@@ -241,6 +246,15 @@ func (d *DB) migrate() error {
 		if _, err := tx.Exec(`
 			ALTER TABLE tasks ADD COLUMN offered TEXT NOT NULL DEFAULT '';
 			ALTER TABLE tasks ADD COLUMN version INTEGER NOT NULL DEFAULT 1;`); err != nil {
+			return err
+		}
+	}
+	if version >= 2 && version < 8 && d.tableExists("tasks") {
+		if _, err := tx.Exec(`
+			ALTER TABLE tasks ADD COLUMN author TEXT NOT NULL DEFAULT '';
+			ALTER TABLE tasks ADD COLUMN due INTEGER NOT NULL DEFAULT 0;
+			ALTER TABLE tasks ADD COLUMN due_at INTEGER;
+			ALTER TABLE tasks ADD COLUMN late INTEGER NOT NULL DEFAULT 0;`); err != nil {
 			return err
 		}
 	}
@@ -686,9 +700,9 @@ func (d *DB) CreateTask(id, channel, thread, title, contract, caps, dependsOn st
 func (d *DB) AddTask(t Task) (*Task, error) {
 	now := nowMS()
 	res, err := d.conn.Exec(`
-		INSERT OR IGNORE INTO tasks (id, channel, thread, title, contract_interface, required_caps, depends_on, state, created_at, updated_at, priority, assignee, project)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
-	`, t.ID, t.Channel, t.Thread, t.Title, t.ContractInterface, t.RequiredCaps, t.DependsOn, now, now, t.Priority, t.Assignee, t.Project)
+		INSERT OR IGNORE INTO tasks (id, channel, thread, title, contract_interface, required_caps, depends_on, state, created_at, updated_at, priority, assignee, project, author, due)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)
+	`, t.ID, t.Channel, t.Thread, t.Title, t.ContractInterface, t.RequiredCaps, t.DependsOn, now, now, t.Priority, t.Assignee, t.Project, t.Author, t.Due)
 	if err != nil {
 		return nil, err
 	}
@@ -719,18 +733,19 @@ func (d *DB) UpsertTask(id, channel, thread, title, contract, caps, dependsOn st
 	return d.GetTask(id)
 }
 
-const taskColumns = `id, channel, thread, title, contract_interface, required_caps, depends_on, state, owner, lease_until, created_at, updated_at, priority, assignee, project, offered, version`
+const taskColumns = `id, channel, thread, title, contract_interface, required_caps, depends_on, state, owner, lease_until, created_at, updated_at, priority, assignee, project, offered, version, author, due, due_at`
 
 func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 	var (
 		t          Task
 		owner      sql.NullString
 		leaseUntil sql.NullInt64
+		dueAt      sql.NullInt64
 		createdAt  int64
 		updatedAt  int64
 	)
 	err := row.Scan(&t.ID, &t.Channel, &t.Thread, &t.Title, &t.ContractInterface, &t.RequiredCaps, &t.DependsOn,
-		&t.State, &owner, &leaseUntil, &createdAt, &updatedAt, &t.Priority, &t.Assignee, &t.Project, &t.Offered, &t.Version)
+		&t.State, &owner, &leaseUntil, &createdAt, &updatedAt, &t.Priority, &t.Assignee, &t.Project, &t.Offered, &t.Version, &t.Author, &t.Due, &dueAt)
 	if err != nil {
 		return Task{}, err
 	}
@@ -740,6 +755,10 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 	if leaseUntil.Valid && leaseUntil.Int64 > 0 {
 		ts := msToTime(leaseUntil.Int64)
 		t.LeaseUntil = &ts
+	}
+	if dueAt.Valid {
+		ts := msToTime(dueAt.Int64)
+		t.DueAt = &ts
 	}
 	t.CreatedAt = msToTime(createdAt)
 	t.UpdatedAt = msToTime(updatedAt)
@@ -1035,6 +1054,17 @@ func (d *DB) ExpiringTasks(before time.Time) ([]Task, error) {
 	return d.queryTasks(`SELECT `+taskColumns+` FROM tasks WHERE `+heldTask+` AND lease_until < ?`, before.UnixMilli())
 }
 
+// TakeOverdue lists the held tasks that are past their due time, each once per holder.
+func (d *DB) TakeOverdue(now time.Time) ([]Task, error) {
+	list, err := d.queryTasks(`SELECT `+taskColumns+` FROM tasks WHERE `+heldTask+` AND due_at < ? AND NOT late`, now.UnixMilli())
+	for i, t := range list {
+		if _, err := d.conn.Exec(`UPDATE tasks SET late = 1 WHERE id = ?`, t.ID); err != nil {
+			return list[:i], err
+		}
+	}
+	return list, err
+}
+
 // ExtendLease moves the end of a lease without counting as news about the task.
 func (d *DB) ExtendLease(taskID, agent string, until time.Time) error {
 	_, err := d.conn.Exec(`UPDATE tasks SET lease_until = ? WHERE id = ? AND owner = ? AND state IN (?, ?)`,
@@ -1098,8 +1128,9 @@ func (d *DB) ClaimTask(taskID, agent string, leaseSeconds int) (*Task, error) {
 	expires := now + int64(leaseSeconds)*1000
 	if _, err := tx.Exec(`
 		UPDATE tasks SET state = ?, version = version + (owner IS NOT ? OR NOT ?), owner = ?, lease_until = ?, updated_at = ?,
-			offered = CASE WHEN ? THEN '' ELSE offered END WHERE id = ?
-	`, StateClaimed, agent, live, agent, expires, now, takeover || !live, taskID); err != nil {
+			offered = CASE WHEN ? THEN '' ELSE offered END,
+			due_at = CASE WHEN ? THEN due_at WHEN due > 0 THEN ? + due * 60000 END, late = late AND ? WHERE id = ?
+	`, StateClaimed, agent, live, agent, expires, now, takeover || !live, live, now, live, taskID); err != nil {
 		return nil, err
 	}
 	if takeover {
@@ -1585,7 +1616,11 @@ CREATE TABLE IF NOT EXISTS tasks (
 	project TEXT NOT NULL DEFAULT '',
 	lost INTEGER NOT NULL DEFAULT 0,
 	offered TEXT NOT NULL DEFAULT '',
-	version INTEGER NOT NULL DEFAULT 1
+	version INTEGER NOT NULL DEFAULT 1,
+	author TEXT NOT NULL DEFAULT '',
+	due INTEGER NOT NULL DEFAULT 0,
+	due_at INTEGER,
+	late INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS settings (

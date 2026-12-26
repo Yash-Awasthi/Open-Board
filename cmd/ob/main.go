@@ -53,6 +53,9 @@ type global struct {
 
 func run(argv []string) int {
 	g, args := splitGlobals(argv)
+	if len(args) > 0 && args[0] == "run" {
+		return cmdRun(g, args[1:])
+	}
 	if len(args) == 0 {
 		printUsage()
 		return 2
@@ -144,7 +147,7 @@ usage:
   ob tail <thread> [--after <id>] [--follow] [--limit 100]
   ob tasks [<thread>] [--state open|queued|claimed|working|done|failed]
   ob tasks create <thread> <title...> [--id <id>] [--contract <iface>] [--caps <caps>] [--depends <id,id>]
-                  [--priority 0-3] [--for <agent>] [--as <agent>]
+                  [--priority 0-3] [--due <minutes>] [--for <agent>] [--as <agent>]
   ob claim <task-id> | --next <thread> --as <agent> [--lease 300] [--wait 10m]
   ob working <task-id> --as <agent> [note...]
   ob done <task-id> --as <agent> [summary...] [--force]
@@ -152,6 +155,7 @@ usage:
   ob release <task-id> --as <agent> [--to <agent>] [note...]
   ob reopen <task-id> --as <agent> [--to <agent>] [note...]   # done or failed, to be worked on again
   ob cancel <task-id> --as <agent> [reason...]
+  ob run [--cores <n>] [--wait 10m] -- <command> [args...]   # a build or test suite, when there are cores for it
   ob pause | resume                           # stop or go on handing out tasks
   ob lock <path>|#<name> [--task <id>] --as <agent>
   ob unlock <path> [--force] [--as <agent>]
@@ -201,6 +205,8 @@ func splitGlobals(argv []string) (global, []string) {
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
 		switch {
+		case a == "--": // what follows belongs to another command
+			return g, append(rest, argv[i:]...)
 		case a == "--json":
 			g.json = true
 		case a == "--server" && i+1 < len(argv):
@@ -770,6 +776,7 @@ func cmdTasks(g global, args []string) int {
 	caps := fs.String("caps", "", "required capabilities for create")
 	depends := fs.String("depends", "", "task ids this one waits for, comma separated")
 	priority := fs.Int("priority", db.DefaultPriority, "0 (most urgent) to 3")
+	due := fs.Int("due", 0, "minutes it may take once claimed")
 	to := fs.String("for", "", "agent or person the task is meant for")
 	as := fs.String("as", envOr("OB_ACTOR", "human"), "who creates it")
 	pos, ok := parse(fs, args)
@@ -789,7 +796,7 @@ func cmdTasks(g global, args []string) int {
 		err := c.do(http.MethodPost, "/api/tasks", map[string]any{
 			"channel": g.channel, "thread": thread, "title": title,
 			"id": *id, "contract": *contract, "caps": *caps, "depends_on": *depends,
-			"priority": *priority, "for": *to, "by": *as, "project": mcp.Project("."),
+			"priority": *priority, "for": *to, "by": *as, "project": mcp.Project("."), "due": *due,
 		}, &out)
 		if err != nil {
 			return fail(err)

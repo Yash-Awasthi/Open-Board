@@ -17,7 +17,7 @@ import (
 var ErrDamaged = errors.New("the board file is damaged")
 
 const (
-	schemaVersion = 7
+	schemaVersion = 8
 	// salvageStep is how many rows are read at a time, and how many ids are tried
 	// one by one where that fails.
 	salvageStep = 500

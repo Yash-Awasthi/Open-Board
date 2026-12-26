@@ -115,7 +115,7 @@ func toolDefinitions(opts Options, maxWait int) []map[string]any {
 				"wait":   num(fmt.Sprintf("Seconds, max %d", maxWait)),
 				"after":  num("Message id"),
 				"limit":  num("Max 200, from the last summary"),
-				"search": str("Text to find in any room"),
+				"search": str("Find in any room"),
 			}),
 		tool("board_status", "Who is here, open tasks, file locks and rooms.",
 			map[string]any{
@@ -128,10 +128,11 @@ func toolDefinitions(opts Options, maxWait int) []map[string]any {
 				"id":       str("Task id"),
 				"title":    str("For add"),
 				"room":     room,
-				"after":    str("For add: ids it depends on"),
+				"after":    str("Ids it depends on"),
 				"contract": str("Interface to deliver"),
 				"priority": num("0 urgent to 3, default 2"),
 				"to":       str("Who does it"),
+				"due":      num("Minutes allowed"),
 				"note":     str("What changed, is left or went wrong"),
 				"wait":     num("For claim: seconds"),
 			}, "op"),
@@ -139,13 +140,13 @@ func toolDefinitions(opts Options, maxWait int) []map[string]any {
 			map[string]any{
 				"paths":   map[string]any{"type": "array", "items": plain("string")},
 				"release": plain("boolean"),
-				"wait":    num("Seconds to wait for a path someone holds"),
+				"wait":    num("Seconds to wait if held"),
 				"task":    str("Task id; done releases its locks"),
 			}),
 		tool("board_slice", "Read parts of a file by symbol or line range.",
 			map[string]any{
 				"path":   plain("string"),
-				"target": str("Comma separated, such as Open,10-60"),
+				"target": str("Such as Open,10-60"),
 			}, "path"),
 		tool("board_connectors", "List connectors (local MCP servers) and their tools.",
 			map[string]any{
@@ -310,6 +311,11 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 	}
 	if asking := among(posts.asking); len(asking) > 0 {
 		sent += "\nwaiting for its user, so may be slow: @" + strings.Join(asking, " @")
+	}
+	for _, n := range names {
+		if l, ok := posts.limited[n]; ok {
+			sent += fmt.Sprintf("\n@%s has used %s, and may stop answering", n, l)
+		}
 	}
 	sent += s.unreached(ctx, away, unknown)
 	// Nobody who is away can answer, so waiting for them only burns time.
@@ -621,6 +627,7 @@ func (s *session) status(ctx context.Context, raw json.RawMessage) (string, erro
 		Paused  bool        `json:"paused"`
 		Locks   []lockRow   `json:"locks"`
 		Threads []threadRow `json:"threads"`
+		Runs    []runRow    `json:"runs"`
 	}
 	q := url.Values{"state": {or(a.State, "open")}, "limit": {fmt.Sprint(maxTaskLines)}}
 	if a.Room != "" {
@@ -638,7 +645,7 @@ func (s *session) status(ctx context.Context, raw json.RawMessage) (string, erro
 	if out.Paused {
 		parts = append(parts, "board paused: no task is handed out")
 	}
-	for _, part := range []string{formatTasks(out.Tasks, out.More, out.Closed, s.project()), s.formatLocks(out.Locks), formatThreads(out.Threads)} {
+	for _, part := range []string{formatTasks(out.Tasks, out.More, out.Closed, s.project()), s.formatLocks(out.Locks), formatRuns(out.Runs), formatThreads(out.Threads)} {
 		if part != "" {
 			parts = append(parts, part)
 		}
@@ -651,6 +658,7 @@ func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error)
 		Op, ID, Title, Room, After, Contract, Note, To string
 
 		Lease    int
+		Due      int
 		Priority *int
 		Wait     float64
 	}
@@ -694,7 +702,7 @@ func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error)
 	case "add":
 		return post("/api/tasks", map[string]any{
 			"thread": or(a.Room, DefaultRoom), "id": a.ID, "title": a.Title, "contract": a.Contract, "depends_on": a.After,
-			"priority": a.Priority, "for": SanitizeName(a.To), "by": s.me(), "project": s.project(),
+			"priority": a.Priority, "for": SanitizeName(a.To), "by": s.me(), "project": s.project(), "due": a.Due,
 		})
 	case "claim":
 		if a.Lease == 0 && s.c.PID == 0 {
@@ -893,6 +901,7 @@ func (s *session) chatSend(ctx context.Context, room string, names []string, mes
 		sent.repeated = sent.repeated && reply.Repeated
 		sent.ids, sent.warnings = append(sent.ids, reply.Event.ID), append(sent.warnings, reply.Warnings...)
 		sent.away, sent.unknown, sent.quiet, sent.asking = reply.Away, reply.Unknown, reply.Quiet, reply.Asking
+		sent.limited = reply.Limited
 	}
 	return sent, nil
 }
@@ -904,6 +913,7 @@ type posted struct {
 	unknown  []string
 	quiet    []string
 	asking   []string
+	limited  map[string]usageLimit
 	repeated bool // every part had been posted before
 }
 
@@ -915,6 +925,8 @@ type postReply struct {
 	Unknown  []string `json:"unknown"`
 	Quiet    []string `json:"quiet"`
 	Asking   []string `json:"asking"`
+
+	Limited map[string]usageLimit `json:"limited"`
 }
 
 func (s *session) post(ctx context.Context, room, content string, once bool) (out postReply, err error) {

@@ -25,7 +25,7 @@ func TestMigrateV2(t *testing.T) {
 		ALTER TABLE tasks DROP COLUMN priority;
 		ALTER TABLE tasks DROP COLUMN assignee;
 		ALTER TABLE tasks DROP COLUMN project;
-		ALTER TABLE tasks DROP COLUMN offered;
+		ALTER TABLE tasks DROP COLUMN author; ALTER TABLE tasks DROP COLUMN due; ALTER TABLE tasks DROP COLUMN due_at; ALTER TABLE tasks DROP COLUMN late; ALTER TABLE tasks DROP COLUMN offered;
 		ALTER TABLE tasks DROP COLUMN version;
 		ALTER TABLE tasks DROP COLUMN lost;
 		DROP TABLE settings;
@@ -60,7 +60,7 @@ func TestMigrateV3(t *testing.T) {
 		ALTER TABLE tasks DROP COLUMN priority;
 		ALTER TABLE tasks DROP COLUMN assignee;
 		ALTER TABLE tasks DROP COLUMN project;
-		ALTER TABLE tasks DROP COLUMN offered;
+		ALTER TABLE tasks DROP COLUMN author; ALTER TABLE tasks DROP COLUMN due; ALTER TABLE tasks DROP COLUMN due_at; ALTER TABLE tasks DROP COLUMN late; ALTER TABLE tasks DROP COLUMN offered;
 		ALTER TABLE tasks DROP COLUMN version;
 		ALTER TABLE tasks DROP COLUMN lost;
 		DROP TABLE settings;
@@ -91,7 +91,7 @@ func TestMigrateV4(t *testing.T) {
 		ALTER TABLE tasks DROP COLUMN priority;
 		ALTER TABLE tasks DROP COLUMN assignee;
 		ALTER TABLE tasks DROP COLUMN project;
-		ALTER TABLE tasks DROP COLUMN offered;
+		ALTER TABLE tasks DROP COLUMN author; ALTER TABLE tasks DROP COLUMN due; ALTER TABLE tasks DROP COLUMN due_at; ALTER TABLE tasks DROP COLUMN late; ALTER TABLE tasks DROP COLUMN offered;
 		ALTER TABLE tasks DROP COLUMN version;
 		ALTER TABLE tasks DROP COLUMN lost;
 		DROP TABLE settings;
@@ -118,7 +118,7 @@ func TestMigrateV5(t *testing.T) {
 	if _, err := d.AddTask(Task{ID: "T1", Channel: "c", Thread: "s", Title: "parse", Priority: 0, Assignee: "amy"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.conn.Exec(`ALTER TABLE tasks DROP COLUMN offered;
+	if _, err := d.conn.Exec(`ALTER TABLE tasks DROP COLUMN author; ALTER TABLE tasks DROP COLUMN due; ALTER TABLE tasks DROP COLUMN due_at; ALTER TABLE tasks DROP COLUMN late; ALTER TABLE tasks DROP COLUMN offered;
 		ALTER TABLE tasks DROP COLUMN version;
 		ALTER TABLE tasks DROP COLUMN lost; DROP TABLE settings; PRAGMA user_version = 5;`); err != nil {
 		t.Fatal(err)
@@ -146,7 +146,7 @@ func TestMigrateV6(t *testing.T) {
 	if _, err := d.CreateTask("T1", "c", "s", "parse", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.conn.Exec(`ALTER TABLE tasks DROP COLUMN offered; ALTER TABLE tasks DROP COLUMN version; PRAGMA user_version = 6;`); err != nil {
+	if _, err := d.conn.Exec(`ALTER TABLE tasks DROP COLUMN author; ALTER TABLE tasks DROP COLUMN due; ALTER TABLE tasks DROP COLUMN due_at; ALTER TABLE tasks DROP COLUMN late; ALTER TABLE tasks DROP COLUMN offered; ALTER TABLE tasks DROP COLUMN version; PRAGMA user_version = 6;`); err != nil {
 		t.Fatal(err)
 	}
 	d.Close()
@@ -197,5 +197,70 @@ func TestUnreadIsFastOnALargeBoard(t *testing.T) {
 	t.Logf("unread over 50,000 events: %s", best)
 	if best > 50*time.Millisecond {
 		t.Fatalf("unread took %s", best)
+	}
+}
+
+func TestMigrateV7(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "board.sqlite")
+	d, err := OpenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateTask("T1", "default", "s", "old", "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.conn.Exec(`ALTER TABLE tasks DROP COLUMN author; ALTER TABLE tasks DROP COLUMN due;
+		ALTER TABLE tasks DROP COLUMN due_at; ALTER TABLE tasks DROP COLUMN late; PRAGMA user_version = 7;`); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	if d, err = OpenFile(path); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if got, err := d.ClaimTask("T1", "amy", 60); err != nil || got.DueAt != nil || got.Title != "old" {
+		t.Fatalf("claim after the upgrade: %+v %v", got, err)
+	}
+}
+
+func TestDueTime(t *testing.T) {
+	d, err := OpenFile(filepath.Join(t.TempDir(), "board.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, err := d.AddTask(Task{ID: "T1", Channel: "default", Thread: "s", Title: "x", Author: "lead", Due: 30}); err != nil {
+		t.Fatal(err)
+	}
+	overdue := func(after time.Duration) int {
+		t.Helper()
+		list, err := d.TakeOverdue(time.Now().Add(after))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(list)
+	}
+	if overdue(time.Hour) != 0 {
+		t.Fatal("a queued task cannot be overdue")
+	}
+	first, err := d.ClaimTask("T1", "amy", 7200)
+	if err != nil || first.DueAt == nil || time.Until(*first.DueAt) < 29*time.Minute || first.Author != "lead" {
+		t.Fatalf("claimed: %+v %v", first, err)
+	}
+	time.Sleep(3 * time.Millisecond)
+	if again, err := d.ClaimTask("T1", "amy", 7200); err != nil || !again.DueAt.Equal(*first.DueAt) {
+		t.Fatalf("renewing moved the due time: %+v %v", again, err)
+	}
+	if overdue(0) != 0 || overdue(time.Hour) != 1 || overdue(time.Hour) != 0 {
+		t.Fatal("an overdue task is reported once, and not early")
+	}
+	if _, err := d.ReleaseTask("T1", "amy", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ClaimTask("T1", "bob", 7200); err != nil {
+		t.Fatal(err)
+	}
+	if overdue(time.Hour) != 1 {
+		t.Fatal("the next holder gets a due time of its own")
 	}
 }

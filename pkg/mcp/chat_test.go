@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -244,5 +245,53 @@ func TestSanitizeName(t *testing.T) {
 		if got := mcp.SanitizeName(in); got != want {
 			t.Errorf("SanitizeName(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestALongMessageArrivesInOneRead(t *testing.T) {
+	broker := realBroker(t)
+	alpha, beta := startAgent(t, broker.URL, "alpha"), startAgent(t, broker.URL, "beta")
+	beta.send("tools/call", map[string]any{"name": "chat_read", "arguments": map[string]any{"wait": 10}})
+	time.Sleep(100 * time.Millisecond)
+	toolText(t, alpha.rpc("tools/call", map[string]any{"name": "chat_send", "arguments": map[string]any{
+		"to": "beta", "message": strings.TrimSpace(strings.Repeat("word ", 450)),
+	}}))
+	if got := toolText(t, beta.read()); strings.Count(got, "@alpha]") != 3 {
+		t.Fatalf("the parts came apart: %d of 3", strings.Count(got, "@alpha]"))
+	}
+}
+
+func TestStatusShowsDueTimesRunsAndLimits(t *testing.T) {
+	broker := realBroker(t)
+	alpha, beta := startAgent(t, broker.URL, "alpha"), startAgent(t, broker.URL, "beta")
+	post := func(path string, body map[string]any) *http.Response {
+		t.Helper()
+		data, _ := json.Marshal(body)
+		resp, err := http.Post(broker.URL+path, "application/json", bytes.NewReader(data))
+		if err != nil || resp.StatusCode/100 != 2 {
+			t.Fatalf("%s: %v %v", path, resp, err)
+		}
+		t.Cleanup(func() { resp.Body.Close() })
+		return resp
+	}
+	post("/api/agents", map[string]any{"name": "beta", "pid": os.Getpid(), "session": "b1"})
+	post("/api/touch", map[string]any{"session": "b1", "limit": map[string]any{"name": "5-hour", "used": 93, "resets": time.Now().Add(time.Hour)}})
+	run := post("/api/run", map[string]any{"label": "go test", "folder": "repo", "cores": 1})
+	if err := json.NewDecoder(run.Body).Decode(&struct{}{}); err != nil {
+		t.Fatal(err)
+	}
+	toolText(t, alpha.rpc("tools/call", map[string]any{"name": "board_task", "arguments": map[string]any{"op": "add", "title": "x", "due": 30}}))
+	claimed := toolText(t, beta.rpc("tools/call", map[string]any{"name": "board_task", "arguments": map[string]any{"op": "claim"}}))
+	if !strings.Contains(claimed, " due ") || strings.Contains(claimed, "OVERDUE") {
+		t.Fatalf("claim: %s", claimed)
+	}
+	status := toolText(t, alpha.rpc("tools/call", map[string]any{"name": "board_status", "arguments": map[string]any{}}))
+	for _, want := range []string{" due ", "go test running (cores: 1) for", "has used 93% of its 5-hour limit, until"} {
+		if !strings.Contains(status, want) {
+			t.Errorf("status lacks %q:\n%s", want, status)
+		}
+	}
+	if sent := toolText(t, alpha.rpc("tools/call", map[string]any{"name": "chat_send", "arguments": map[string]any{"to": "beta", "message": "hi"}})); !strings.Contains(sent, "@beta has used 93%") {
+		t.Errorf("send: %s", sent)
 	}
 }

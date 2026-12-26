@@ -38,8 +38,10 @@ type hookInput struct {
 	// LocksOnly asks for refusals and leaves the news for a hook that can pass it on.
 	LocksOnly bool `json:"-"`
 	// App is set where hooks and MCP server may share no process.
-	App       string `json:"-"`
-	ToolInput struct {
+	App string `json:"-"`
+	// Transcript is where Codex notes how much of its limits is spent.
+	Transcript string `json:"transcript_path"`
+	ToolInput  struct {
 		FilePath     string `json:"file_path"`
 		NotebookPath string `json:"notebook_path"`
 		Command      string `json:"command"`
@@ -226,6 +228,23 @@ func (in hookInput) targets() []string {
 	return []string{path}
 }
 
+func (in hookInput) powershell() bool {
+	return in.ToolName == "PowerShell" || in.AnyShell && runtime.GOOS == "windows"
+}
+
+func (in hookInput) heavy() bool {
+	cmd := in.ToolInput.Command
+	return cmd != "" && shellwrites.Heavy(cmd, in.powershell())
+}
+
+// limit is what is worth telling others about the session's usage limits.
+func (in hookInput) limit() *codexapp.Limit {
+	if !in.AnyShell || in.Transcript == "" {
+		return nil
+	}
+	return codexapp.NearLimit(in.Transcript, time.Now())
+}
+
 // beforeTool returns why a tool call must not run, or else what the session
 // should know: who is changing the same files, and that it has mail.
 func beforeTool(c *apiClient, in hookInput, hosts ...int) (refusal, news string) {
@@ -237,12 +256,13 @@ func beforeTool(c *apiClient, in hookInput, hosts ...int) (refusal, news string)
 		Locked  []touched
 		Also    []touched
 		Threads []mcp.Unread
+		Queue   bool
 	}
 	asks := in.ToolName == "AskUserQuestion"
 	err := c.do(http.MethodPost, "/api/touch", map[string]any{
 		"session": in.SessionID, "host_pids": hosts, "paths": in.targets(), "asking": asks,
 		"quiet":      in.AgentID != "", // the main session has to hear of its mail
-		"locks_only": in.LocksOnly, "app": in.App,
+		"locks_only": in.LocksOnly, "app": in.App, "heavy": in.heavy(), "limit": in.limit(),
 	}, &out)
 	if err != nil {
 		return "", ""
@@ -271,6 +291,14 @@ func beforeTool(c *apiClient, in hookInput, hosts ...int) (refusal, news string)
 		lines = append(lines, fmt.Sprintf("Open-Board: @%s is also changing %s (%s ago). Agree with them who goes first.",
 			t.Agent, filepath.Base(t.Path), shortDuration(time.Duration(t.Ago)*time.Second)))
 	}
+	if exe, err := os.Executable(); out.Queue && err == nil {
+		if strings.Contains(exe, " ") {
+			if exe = `"` + exe + `"`; in.powershell() {
+				exe = "& " + exe
+			}
+		}
+		lines = append(lines, "Open-Board: other sessions use this machine too. Put "+exe+" run -- in front of builds and test suites, so that they take turns.")
+	}
 	if len(out.Threads) > 0 {
 		lines = append(lines, "Open-Board. "+mcp.UnreadText(out.Threads))
 	}
@@ -279,7 +307,7 @@ func beforeTool(c *apiClient, in hookInput, hosts ...int) (refusal, news string)
 
 // setAsking tells the board that the session waits for its user, or no longer does.
 func setAsking(c *apiClient, in hookInput, on bool, hosts ...int) {
-	_ = c.do(http.MethodPost, "/api/touch", map[string]any{"session": in.SessionID, "host_pids": hosts, "quiet": true, "asking": on, "app": in.App}, nil)
+	_ = c.do(http.MethodPost, "/api/touch", map[string]any{"session": in.SessionID, "host_pids": hosts, "quiet": true, "asking": on, "app": in.App, "limit": in.limit()}, nil)
 }
 
 // closedSession reports a name whose host process is gone: it will never release
