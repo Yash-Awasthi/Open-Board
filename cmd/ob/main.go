@@ -33,7 +33,6 @@ import (
 	"github.com/Yash-Awasthi/open-board/pkg/logfile"
 	"github.com/Yash-Awasthi/open-board/pkg/mcp"
 	"github.com/Yash-Awasthi/open-board/pkg/shellwrites"
-	"github.com/Yash-Awasthi/open-board/pkg/slack"
 	"github.com/Yash-Awasthi/open-board/pkg/slice"
 	"github.com/Yash-Awasthi/open-board/pkg/tasks"
 	"github.com/Yash-Awasthi/open-board/pkg/wake"
@@ -101,8 +100,6 @@ func run(argv []string) int {
 		return cmdNotes(g, rest)
 	case "history":
 		return cmdHistory(g, rest)
-	case "branch", "branches":
-		return cmdBranch(g, rest)
 	case "share":
 		return cmdShare(g, rest)
 	case "issues":
@@ -111,8 +108,6 @@ func run(argv []string) int {
 		return cmdWorktree(g, rest)
 	case "preflight":
 		return cmdPreflight(g, rest)
-	case "slack":
-		return cmdSlack(rest)
 	case "pause", "resume":
 		return cmdPause(g, cmd == "pause", rest)
 	case "lock":
@@ -175,18 +170,16 @@ usage:
   ob reopen <task-id> --as <agent> [--to <agent>] [note...]   # done or failed, to be worked on again
   ob cancel <task-id> --as <agent> [reason...]
   ob run [--cores <n>] [--wait 10m] -- <command> [args...]   # a build or test suite, when there are cores for it
-  ob role <agent> lead|member [note...]       # only leads may then change members, goals and the tasks of others
+  ob role <agent> lead|helper|web|member [note...]   # lead manages the others; helper and web take the tasks meant for them
   ob rename <agent> <new-name>
   ob retire <agent> [reason...]               # its tasks go back to the queue; ob restore <agent> undoes it
   ob invite <name> [--lead] [--room <room>] [--replace] [what to do...]   # prints a join code for a chat
   ob notes                                    # what sessions in this repository start with
   ob history <task-id>                        # every change to a task
-  ob branch [list | create <name> | diff <name> | merge <name> | delete <name>]   # a copy of the channel to plan in
   ob share [--dry-run] [--messages] [--create]   # merge this repository's tasks and notes with other machines, over its remote
-  ob issues pull|push <tracker> ...           # github, gitlab, jira, linear, azure or notion; ob issues shows how
+  ob issues pull|push ...                     # exchange tasks with GitHub issues; ob issues shows how
   ob worktree add <name> | list | remove <name>
   ob preflight [--base <branch>] [-- <test command>]   # what would hold up a pull request
-  ob slack check                              # try out the approvals set up in slack.json
   ob pause | resume                           # stop or go on handing out tasks
   ob lock <path>|#<name> [--task <id>] --as <agent>
   ob unlock <path> [--force] [--as <agent>]
@@ -461,14 +454,6 @@ func cmdServe(g global, args []string) int {
 	defer connectorMgr.Close()
 	srv.Connectors = connectorMgr
 
-	desk, err := slack.NewDesk(filepath.Join(store.Dir(), "slack.json"), daemon.Printf)
-	if err != nil {
-		daemon.Printf("slack approvals are off: %v", err)
-		fmt.Fprintf(os.Stderr, "warning: slack approvals are off: %v\n", err)
-	} else if desk != nil {
-		srv.Approver = desk
-	}
-
 	supervisor := agents.NewSupervisor(registry, store.Dir())
 	supervisor.Logf = daemon.Printf
 	supervisor.OnFailure = func(e agents.Exit) {
@@ -514,9 +499,6 @@ func cmdServe(g global, args []string) int {
 			srv.SendSystem(ch, fmt.Sprintf("reclaimed %d expired task lease(s)", n))
 			daemon.Printf("channel %s: reclaimed %d expired task lease(s)", ch, n)
 		},
-	}
-	if desk != nil {
-		go desk.Run(ctx)
 	}
 	go reaper.Run(ctx)
 	go srv.RunGates(ctx)

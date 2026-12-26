@@ -1456,12 +1456,12 @@ func (d *DB) SetAgentState(name, state string) error {
 
 // GetAgent returns one registered agent.
 func (d *DB) GetAgent(name string) (*Agent, error) {
-	row := d.conn.QueryRow(`SELECT name, capabilities, COALESCE(pid, 0), COALESCE(state, 'idle'), last_seen FROM agents WHERE name = ?`, name)
+	row := d.conn.QueryRow(`SELECT name, capabilities, COALESCE(pid, 0), COALESCE(state, 'idle'), last_seen, role, retired FROM agents WHERE name = ?`, name)
 	var (
 		a        Agent
 		lastSeen int64
 	)
-	if err := row.Scan(&a.Name, &a.Capabilities, &a.PID, &a.State, &lastSeen); err != nil {
+	if err := row.Scan(&a.Name, &a.Capabilities, &a.PID, &a.State, &lastSeen, &a.Role, &a.Retired); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, sql.ErrNoRows
 		}

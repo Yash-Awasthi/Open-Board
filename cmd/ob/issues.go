@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net/http"
@@ -15,30 +16,23 @@ import (
 )
 
 const issuesUsage = `usage:
-  ob issues pull <tracker> --room <room> [--project <p>] [--label <l>] [--limit 50] [--dry-run]
-  ob issues push <tracker> [<task-id>...] [--project <p>] [--yes]
+  ob issues pull --room <room> [--repo owner/repo] [--label <l>] [--limit 50] [--dry-run]
+  ob issues push [<task-id>...] [--repo owner/repo] [--yes]
 
-pull turns open issues into tasks, and updates and closes those it made before.
-push closes the issues whose tasks are done, and makes issues of the tasks named.
-It only shows what it would do until it is given --yes.
-
-Each tracker is set up by the environment:
-  github   the gh program; --project owner/repo (default: this repository)
-  gitlab   GITLAB_TOKEN, GITLAB_PROJECT (group/project), GITLAB_URL for one's own server
-  jira     JIRA_URL, JIRA_API_TOKEN, JIRA_PROJECT (key), JIRA_EMAIL for Jira Cloud
-  linear   LINEAR_API_KEY, LINEAR_TEAM (key, such as ENG)
-  azure    AZURE_DEVOPS_PAT, AZURE_DEVOPS_ORG, AZURE_DEVOPS_PROJECT
-  notion   NOTION_TOKEN, NOTION_DATA_SOURCE (id)
+pull turns open GitHub issues into tasks, and updates and closes those it made
+before. push closes the issues whose tasks are done, and makes issues of the
+tasks named. It only shows what it would do until it is given --yes. Both use
+the gh program and your sign-in there.
 `
 
 // maxClosed bounds how many finished tasks a push asks the tracker about.
 const maxClosed = 100
 
-var openTracker = tracker.Open
+var openTracker = tracker.GitHub
 
 func cmdIssues(g global, args []string) int {
 	fs := newFlags("issues")
-	project := fs.String("project", "", "project in the tracker")
+	repo := fs.String("repo", "", "repository (default: this one)")
 	room := fs.String("room", "", "room for new tasks")
 	label := fs.String("label", "", "only issues with this label")
 	limit := fs.Int("limit", 50, "most issues to read")
@@ -49,7 +43,7 @@ func cmdIssues(g global, args []string) int {
 	if !ok {
 		return 2
 	}
-	if len(pos) < 2 || pos[0] != "pull" && pos[0] != "push" || pos[0] == "pull" && (len(pos) > 2 || *room == "") {
+	if len(pos) == 0 || pos[0] != "pull" && pos[0] != "push" || pos[0] == "pull" && (len(pos) > 1 || *room == "") {
 		fmt.Fprint(os.Stderr, issuesUsage)
 		return 2
 	}
@@ -57,7 +51,7 @@ func cmdIssues(g global, args []string) int {
 		return misuse("--limit runs from 1 to 400")
 	}
 	here := mcp.Project(".")
-	t, err := openTracker(pos[1], *project, here)
+	t, err := openTracker(cmp.Or(*repo, here))
 	if err != nil {
 		return fail(err)
 	}
@@ -74,7 +68,7 @@ func cmdIssues(g global, args []string) int {
 		return fail(err)
 	}
 	if pos[0] == "push" {
-		return pushIssues(ctx, g, c, t, all.Tasks, pos[2:], *yes)
+		return pushIssues(ctx, g, c, t, all.Tasks, pos[1:], *yes)
 	}
 
 	list, more, err := t.Open(ctx, tracker.Query{Label: *label, Limit: *limit})

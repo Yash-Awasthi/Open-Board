@@ -7,8 +7,18 @@ import (
 	"time"
 )
 
-// RoleLead may change the other members, the goals, and tasks of others.
-const RoleLead = "lead"
+const (
+	// RoleLead may change the other members, the goals, and tasks of others.
+	RoleLead = "lead"
+	// RoleHelper marks a cheap agent for routine work, and RoleWeb a website,
+	// which can search but sees no files. Work and messages can go to either as
+	// a group.
+	RoleHelper = "helper"
+	RoleWeb    = "web"
+)
+
+// IsGroup reports a role that work can be meant for.
+func IsGroup(name string) bool { return name == RoleHelper || name == RoleWeb }
 
 var (
 	ErrNoMember   = errors.New("nobody on the board has that name")

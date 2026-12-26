@@ -70,67 +70,6 @@ func cmdHistory(g global, args []string) int {
 	return 0
 }
 
-func cmdBranch(g global, args []string) int {
-	const usage = "usage: ob branch [list | create <name> | diff <name> | merge <name> [--dry-run] | delete <name> [--force]] [--as <agent>]"
-	fs := newFlags("branch")
-	as := fs.String("as", "", "who does it (default: the agent of this shell, else a person)")
-	dry := fs.Bool("dry-run", false, "show what a merge would do")
-	force := fs.Bool("force", false, "delete it with changes that are not merged")
-	pos, ok := parse(fs, args)
-	if !ok {
-		return 2
-	}
-	c := newAPIClient(g)
-	if len(pos) == 0 || len(pos) == 1 && pos[0] == "list" {
-		var out struct {
-			Branches []struct {
-				Name          string   `json:"name"`
-				Ahead, Behind int      `json:",omitempty"`
-				Conflicts     []string `json:"conflicts"`
-			} `json:"branches"`
-		}
-		if err := c.do(http.MethodGet, "/api/branches", nil, &out); err != nil {
-			return fail(err)
-		}
-		if g.json {
-			return printJSON(out)
-		}
-		if len(out.Branches) == 0 {
-			fmt.Println("no branches of " + g.channel)
-		}
-		for _, b := range out.Branches {
-			fmt.Printf("%s  %d changes to merge, %d behind, %d conflicts\n", b.Name, b.Ahead, b.Behind, len(b.Conflicts))
-		}
-		return 0
-	}
-	if len(pos) != 2 || !slices.Contains([]string{"create", "diff", "merge", "delete"}, pos[0]) {
-		return misuse(usage)
-	}
-	op, name := pos[0], pos[1]
-	if op == "diff" {
-		op, *dry = "merge", true
-	}
-	if *as == "" {
-		*as = whoAmI(c)
-	}
-	var report db.MergeReport
-	if err := c.do(http.MethodPost, "/api/branches", map[string]any{"op": op, "name": name, "by": *as, "dry": *dry, "force": *force}, &report); err != nil {
-		return fail(err)
-	}
-	if g.json {
-		return printJSON(report)
-	}
-	switch op {
-	case "create":
-		fmt.Printf("%s is a branch of %s; work on it with --channel %s\n", name, g.channel, name)
-	case "delete":
-		fmt.Println("deleted " + name)
-	default:
-		printReport(report, name, g.channel)
-	}
-	return 0
-}
-
 func printReport(r db.MergeReport, here, there string) {
 	for _, part := range []struct {
 		title string

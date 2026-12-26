@@ -361,58 +361,43 @@ func TestIssuesBothWays(t *testing.T) {
 	fake := &fakeTracker{issues: map[string]*tracker.Issue{"1": {Key: "1", Link: "https://fake.example/1", Title: "bug"}}}
 	old := openTracker
 	defer func() { openTracker = old }()
-	openTracker = func(string, string, string) (tracker.Tracker, error) { return fake, nil }
+	openTracker = func(string) (tracker.Tracker, error) { return fake, nil }
 
-	if out, code := output(t, c, "issues", "pull", "fake", "--room", "gh"); code != 0 || !strings.Contains(out, "+ gh.T1 bug") {
+	if out, code := output(t, c, "issues", "pull", "--room", "gh"); code != 0 || !strings.Contains(out, "+ gh.T1 bug") {
 		t.Fatalf("pull: %d %s", code, out)
 	}
 	must(t, c, "/api/tasks", map[string]any{"id": "T5", "thread": "s", "title": "mine"})
 	must(t, c, "/api/done", map[string]any{"task_id": "gh.T1", "agent": "ann", "force": true})
-	if out, code := output(t, c, "issues", "push", "fake", "T5"); code != 0 || !strings.Contains(out, "nothing was written") || fake.created != 0 || fake.issues["1"].Closed {
+	if out, code := output(t, c, "issues", "push", "T5"); code != 0 || !strings.Contains(out, "nothing was written") || fake.created != 0 || fake.issues["1"].Closed {
 		t.Fatalf("without --yes nothing is written: %d %s", code, out)
 	}
-	if out, code := output(t, c, "issues", "push", "fake", "T5", "--yes"); code != 0 || fake.created != 1 || !fake.issues["1"].Closed {
+	if out, code := output(t, c, "issues", "push", "T5", "--yes"); code != 0 || fake.created != 1 || !fake.issues["1"].Closed {
 		t.Errorf("push: %d %s", code, out)
 	}
-	if out, _ := output(t, c, "issues", "push", "fake", "T5", "--yes"); fake.created != 1 || !strings.Contains(out, "has an issue already") {
+	if out, _ := output(t, c, "issues", "push", "T5", "--yes"); fake.created != 1 || !strings.Contains(out, "has an issue already") {
 		t.Errorf("a second push: %s", out)
 	}
 	fake.issues["9"].Closed = true
-	if out, _ := output(t, c, "issues", "pull", "fake", "--room", "gh"); !strings.Contains(out, "closed T5 mine") {
+	if out, _ := output(t, c, "issues", "pull", "--room", "gh"); !strings.Contains(out, "closed T5 mine") {
 		t.Errorf("an issue closed there: %s", out)
 	}
-	if out, code := output(t, c, "issues", "push", "fake", "none", "--yes"); code == 0 || !strings.Contains(out, "no such task") {
+	if out, code := output(t, c, "issues", "push", "none", "--yes"); code == 0 || !strings.Contains(out, "no such task") {
 		t.Errorf("unknown task: %d %s", code, out)
 	}
-	for _, args := range [][]string{{}, {"pull", "fake"}, {"sync", "fake"}, {"pull", "fake", "x", "--room", "r"}} {
+	for _, args := range [][]string{{}, {"pull"}, {"sync"}, {"pull", "x", "--room", "r"}} {
 		if _, code := output(t, c, append([]string{"issues"}, args...)...); code != 2 {
 			t.Errorf("%v: %d", args, code)
 		}
 	}
 }
 
-func TestHistoryAndBranchCommands(t *testing.T) {
+func TestHistoryCommand(t *testing.T) {
 	c := hookBoard(t)
 	must(t, c, "/api/tasks", map[string]any{"id": "T1", "thread": "s", "title": "x"})
 	must(t, c, "/api/claim", map[string]any{"task_id": "T1", "agent": "ann"})
 	must(t, c, "/api/tasks/release", map[string]any{"task_id": "T1", "agent": "ann"})
 	if out, code := output(t, c, "history", "T1"); code != 0 || !strings.Contains(out, "claimed, holder ann") || !strings.Contains(out, "queued, no holder") {
 		t.Errorf("history: %d %s", code, out)
-	}
-	for _, step := range []struct {
-		args []string
-		want string
-	}{
-		{[]string{"branch"}, "no branches"},
-		{[]string{"branch", "create", "plan"}, "--channel plan"},
-		{[]string{"branch", "diff", "plan"}, "nothing to do"},
-		{[]string{"branch", "list"}, "plan  0 changes to merge"},
-		{[]string{"branch", "merge", "plan"}, "nothing to do"},
-		{[]string{"branch", "delete", "plan"}, "deleted plan"},
-	} {
-		if out, code := output(t, c, step.args...); code != 0 || !strings.Contains(out, step.want) {
-			t.Errorf("%v: %d %s", step.args, code, out)
-		}
 	}
 }
 

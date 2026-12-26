@@ -1,19 +1,15 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"net/url"
 	"os"
-	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/Yash-Awasthi/open-board/pkg/agents"
 	"github.com/Yash-Awasthi/open-board/pkg/db"
 	"github.com/Yash-Awasthi/open-board/pkg/mcp"
-	"github.com/Yash-Awasthi/open-board/pkg/slack"
 )
 
 // whoAmI names the agent in whose shell this runs, or a person.
@@ -40,7 +36,7 @@ func cmdMember(g global, op string, args []string) int {
 	}
 	needs, usage := 1, "usage: ob "+op+" <agent> [note...]"
 	if op == "role" || op == "rename" {
-		needs, usage = 2, map[string]string{"role": "usage: ob role <agent> lead|member [note...]", "rename": "usage: ob rename <agent> <new-name>"}[op]
+		needs, usage = 2, map[string]string{"role": "usage: ob role <agent> lead|helper|web|member [note...]", "rename": "usage: ob rename <agent> <new-name>"}[op]
 	}
 	if len(pos) < needs {
 		return misuse("%s", usage)
@@ -73,37 +69,10 @@ func cmdMember(g global, op string, args []string) int {
 	case "invite":
 		fmt.Printf("Paste this into the chat, within the hour. It works once.\n\n%s\n", out.Prompt)
 	case "role":
-		fmt.Printf("%s is %s\n", out.Name, map[bool]string{true: "a lead", false: "an ordinary member"}[pos[1] == "lead"])
+		fmt.Printf("%s: %s\n", out.Name, pos[1])
 	default:
 		fmt.Printf("%s: %s\n", map[string]string{"rename": "renamed", "retire": "retired", "restore": "restored"}[op], out.Name)
 	}
-	return 0
-}
-
-func cmdSlack(args []string) int {
-	fs := newFlags("slack")
-	dir := fs.String("dir", defaultDir(), "board directory")
-	pos, ok := parse(fs, args)
-	if !ok {
-		return 2
-	}
-	if len(pos) != 1 || pos[0] != "check" {
-		return misuse("usage: ob slack check [--dir <board directory>]")
-	}
-	path := filepath.Join(*dir, "slack.json")
-	cfg, err := slack.Load(path)
-	if err == nil && cfg == nil {
-		err = fmt.Errorf("there is no %s; docs/SLACK.md says how to write it", path)
-	}
-	if err != nil {
-		return fail(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	if err := slack.Check(ctx, cfg); err != nil {
-		return fail(err)
-	}
-	fmt.Printf("sent a test message. Commands run in these folders will be shown there in full:\n  %s\nRestart the broker (ob down, ob up) for changes to take effect.\n", strings.Join(cfg.Projects, "\n  "))
 	return 0
 }
 

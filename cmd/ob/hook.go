@@ -20,7 +20,6 @@ import (
 	codexapp "github.com/Yash-Awasthi/open-board/pkg/codex"
 	"github.com/Yash-Awasthi/open-board/pkg/mcp"
 	"github.com/Yash-Awasthi/open-board/pkg/shellwrites"
-	"github.com/Yash-Awasthi/open-board/pkg/slack"
 )
 
 // wakeExit is the exit code that makes Claude Code wake the session and show it
@@ -96,21 +95,9 @@ func cmdHook(g global, client ...string) int {
 		if len(out) > 1 {
 			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"hookSpecificOutput": out})
 		}
-	case "PermissionRequest", "Notification": // it waits for its user
+	case "PermissionRequest", "Notification": // it waits for its user; only Codex sends the first
 		c.http.Timeout = 2 * time.Second
 		setAsking(c, in, true, hosts...)
-		if in.Event == "PermissionRequest" {
-			app := "Claude Code"
-			if codex {
-				app = "Codex"
-			}
-			c.http.Timeout = approvalWait
-			if out := askElsewhere(c, app, in, data); out != nil {
-				_ = json.NewEncoder(os.Stdout).Encode(out)
-				c.http.Timeout = 2 * time.Second
-				setAsking(c, in, false, hosts...)
-			}
-		}
 	case "PostToolUse": // the user has answered
 		c.http.Timeout = 2 * time.Second
 		setAsking(c, in, false, hosts...)
@@ -149,48 +136,6 @@ func cmdHook(g global, client ...string) int {
 		}
 	}
 	return 0
-}
-
-// approvalWait outlasts the longest time the broker holds a question.
-const approvalWait = 320 * time.Second
-
-// askElsewhere puts a permission prompt for a shell command to the user in Slack,
-// if that is set up, and returns the answer for the app. Without one the app asks.
-func askElsewhere(c *apiClient, app string, in hookInput, data []byte) any {
-	if in.ToolName != "Bash" && in.ToolName != "PowerShell" {
-		return nil
-	}
-	// The names are compared here because encoding/json ignores case: a "COMMAND"
-	// could show one thing while another runs. A field that is not known may change
-	// how the command runs, such as outside the sandbox.
-	var raw struct {
-		Input map[string]json.RawMessage `json:"tool_input"`
-	}
-	if json.Unmarshal(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")), &raw) != nil {
-		return nil
-	}
-	for name := range raw.Input {
-		if name != "command" && name != "description" && name != "timeout" {
-			return nil
-		}
-	}
-	var command string
-	if json.Unmarshal(raw.Input["command"], &command) != nil {
-		return nil
-	}
-	var out struct{ Decision string }
-	if c.do(http.MethodPost, "/api/approve", slack.Request{App: app, Folder: in.CWD, Command: command}, &out) != nil {
-		return nil
-	}
-	decision := map[string]any{"behavior": out.Decision}
-	switch out.Decision {
-	case slack.Allow:
-	case slack.Deny:
-		decision["message"] = "The user denied this command."
-	default:
-		return nil
-	}
-	return map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PermissionRequest", "decision": decision}}
 }
 
 // hookSelf finds the board agent of the session the hook runs for. The session
@@ -305,8 +250,9 @@ func (in hookInput) limit() *codexapp.Limit {
 // should know: who is changing the same files, and that it has mail.
 func beforeTool(c *apiClient, in hookInput, hosts ...int) (refusal, news string) {
 	type touched struct {
-		Path, Agent string
-		Ago         int
+		Path, Agent       string
+		Ago               int
+		Elsewhere, Locked bool
 	}
 	var out struct {
 		Locked  []touched
@@ -344,6 +290,15 @@ func beforeTool(c *apiClient, in hookInput, hosts ...int) (refusal, news string)
 		return strings.Join(lines[:min(len(lines), 6)], " ") + " Message them with chat_send or work on something else.", ""
 	}
 	for _, t := range out.Also[:min(len(out.Also), 5)] {
+		if t.Elsewhere {
+			does := "is changing"
+			if t.Locked {
+				does = "has locked"
+			}
+			lines = append(lines, fmt.Sprintf("Open-Board: @%s %s %s in another worktree. Both versions will have to be merged, so agree who does what.",
+				t.Agent, does, filepath.Base(t.Path)))
+			continue
+		}
 		lines = append(lines, fmt.Sprintf("Open-Board: @%s is also changing %s (%s ago). Agree with them who goes first.",
 			t.Agent, filepath.Base(t.Path), shortDuration(time.Duration(t.Ago)*time.Second)))
 	}

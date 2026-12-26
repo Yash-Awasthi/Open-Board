@@ -4,7 +4,6 @@ import (
 	"cmp"
 	"fmt"
 	"net/http"
-	"slices"
 	"strconv"
 	"strings"
 
@@ -38,119 +37,6 @@ func (s *Server) handleTaskHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"task": t, "changes": list})
-}
-
-type branchView struct {
-	Name string `json:"name"`
-	// Ahead and Behind count what a merge would change in the parent and in the branch.
-	Ahead     int      `json:"ahead"`
-	Behind    int      `json:"behind"`
-	Conflicts []string `json:"conflicts,omitempty"`
-}
-
-// branchNamed opens a branch of channel. It opens no other name: Get would
-// create it.
-func (s *Server) branchNamed(channel, name string) (*db.DB, error) {
-	if !slices.Contains(s.Store.Channels(), name) {
-		return nil, &boardError{code: http.StatusNotFound, msg: "there is no branch " + strconv.Quote(name)}
-	}
-	b, err := s.Store.Get(name)
-	if err != nil {
-		return nil, err
-	}
-	if parent, err := b.Parent(); err != nil {
-		return nil, err
-	} else if parent != channel {
-		return nil, db.ErrNotBranch
-	}
-	return b, nil
-}
-
-// handleBranches lists, makes, merges and deletes branches of the channel.
-func (s *Server) handleBranches(w http.ResponseWriter, r *http.Request) {
-	if !requireMethod(w, r, http.MethodGet, http.MethodPost) {
-		return
-	}
-	channel, d, ok := s.resolve(w, r)
-	if !ok {
-		return
-	}
-	if r.Method == http.MethodGet {
-		out := []branchView{}
-		for _, name := range s.Store.Channels() {
-			b, err := s.Store.Get(name)
-			if err != nil {
-				continue // it says so when it is used
-			}
-			if parent, err := b.Parent(); err != nil || parent != channel {
-				continue
-			}
-			report, err := d.MergeBranch(channel, b, name, true)
-			if err != nil {
-				writeBoardErr(w, err)
-				return
-			}
-			out = append(out, branchView{Name: name, Ahead: len(report.Sent), Behind: len(report.Received), Conflicts: report.Conflicts})
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"branches": out})
-		return
-	}
-
-	var req struct {
-		Channel string `json:"channel"`
-		Op      string `json:"op"`
-		Name    string `json:"name"`
-		By      string `json:"by"`
-		Dry     bool   `json:"dry"`
-		Force   bool   `json:"force"`
-	}
-	if !decodeBody(w, r, &req) {
-		return
-	}
-	by := cmp.Or(req.By, human)
-	if req.Op == "create" {
-		if _, err := s.Store.Branch(channel, req.Name); err != nil {
-			writeBoardErr(w, err)
-			return
-		}
-		writeJSON(w, http.StatusCreated, map[string]any{"name": req.Name})
-		return
-	}
-	b, err := s.branchNamed(channel, req.Name)
-	if err == nil && !req.Dry {
-		err = mayManage(d, by, "merge or delete a branch")
-	}
-	if err != nil {
-		writeBoardErr(w, err)
-		return
-	}
-	switch req.Op {
-	case "merge":
-		report, err := d.MergeBranch(channel, b, req.Name, req.Dry)
-		if err != nil {
-			writeBoardErr(w, err)
-			return
-		}
-		if !req.Dry {
-			s.merged(d, channel, req.Name, by, report.Stopped, len(report.Sent))
-		}
-		writeJSON(w, http.StatusOK, report)
-	case "delete":
-		report, err := d.MergeBranch(channel, b, req.Name, true)
-		if err == nil && len(report.Sent) > 0 && !req.Force {
-			err = &boardError{code: http.StatusConflict, msg: fmt.Sprintf("%s has %d changes that are not merged", req.Name, len(report.Sent))}
-		}
-		if err == nil {
-			err = s.Store.Drop(req.Name)
-		}
-		if err != nil {
-			writeBoardErr(w, err)
-			return
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"name": req.Name})
-	default:
-		writeErr(w, http.StatusBadRequest, "op must be create, merge or delete")
-	}
 }
 
 // merged tells whom it concerns that the board changed as a whole.

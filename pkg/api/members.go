@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Yash-Awasthi/open-board/pkg/agents"
 	"github.com/Yash-Awasthi/open-board/pkg/db"
 	"github.com/Yash-Awasthi/open-board/pkg/grammar"
 )
@@ -22,7 +23,7 @@ const human = "human"
 const inviteLife = time.Hour
 
 // reserved names speak for the board or for people.
-var reserved = []string{"all", human, "board", "open-board", "supervisor", "agent"}
+var reserved = []string{"all", human, "board", "open-board", "supervisor", "agent", db.RoleHelper, db.RoleWeb}
 
 // mayManage refuses a change that is for the leads. Without a lead everyone may
 // make it. Names are not proven on this board, so this keeps order among agents
@@ -48,6 +49,44 @@ func member(d *db.DB, name string) (string, error) {
 		return "", &boardError{code: http.StatusForbidden, msg: "@" + now.Name + " has been retired from this board"}
 	}
 	return now.Name, nil
+}
+
+// groupLife is how long a website that has gone quiet still belongs to its group.
+const groupLife = 7 * 24 * time.Hour
+
+// inGroup names the agents with a role that are running, or, for a website, were
+// here lately.
+func inGroup(d *db.DB, role string) (names []string) {
+	list, err := d.ListAgents()
+	if err != nil {
+		return nil
+	}
+	for _, a := range list {
+		if a.Role == role && !a.Retired && (a.PID > 0 && agents.Alive(a.PID) || a.PID <= 0 && time.Since(a.LastSeen) < groupLife) {
+			names = append(names, a.Name)
+		}
+	}
+	return names
+}
+
+// members replaces a group by the agents in it other than by. One without any
+// stays, and is reported as unknown.
+func members(d *db.DB, mentions []string, by string) []string {
+	var out []string
+	for _, m := range mentions {
+		names := []string{strings.TrimPrefix(m, "@")}
+		if db.IsGroup(strings.ToLower(names[0])) {
+			if in := slices.DeleteFunc(inGroup(d, strings.ToLower(names[0])), func(n string) bool { return n == by }); len(in) > 0 {
+				names = in
+			}
+		}
+		for _, n := range names {
+			if n = "@" + n; !slices.Contains(out, n) {
+				out = append(out, n)
+			}
+		}
+	}
+	return out
 }
 
 // follow turns mentions of former names into the present ones, and lists the
@@ -152,11 +191,14 @@ func (s *Server) changeMember(d *db.DB, channel string, req memberRequest) (any,
 			}
 			err = d.SetRole(name, db.RoleLead)
 			note = "@" + name + " you lead this board now, says @" + req.By + note + ". In a shell: ob invite, role, rename and retire <name>; in chat: goal: <text>"
+		case db.RoleHelper, db.RoleWeb:
+			err = d.SetRole(name, req.Role)
+			note = "@" + name + " you take the tasks meant for " + req.Role + " now, says @" + req.By + note
 		case "member", "":
 			err = d.SetRole(name, "")
 			note = "@" + name + " no longer leads this board, says @" + req.By + note
 		default:
-			return nil, badRequest("role must be lead or member")
+			return nil, badRequest("role must be lead, helper, web or member")
 		}
 	case "rename":
 		if !validActor(req.To) || strings.ContainsAny(req.To, ",@") || slices.Contains(reserved, req.To) {

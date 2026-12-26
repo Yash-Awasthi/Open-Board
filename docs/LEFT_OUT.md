@@ -1,0 +1,112 @@
+# Left out
+
+Ideas from the tools Open-Board was compared with that are not built, by repository. The aim is that
+all agents can talk to each other and share work, so whatever does not serve that stays here until
+someone asks for it. Numbers stay the same, so an idea can be asked for by its number.
+
+"Built once" marks a feature that was removed again to keep the program small. `git show 5258b47`
+and `git show 3c2f5a4` have the code.
+
+## Worth another look first
+
+- 19 Independent review before a task counts as done.
+- 28 New messages pushed into the session by MCP Events, once clients support it.
+- 41 Answers that stay hidden until everyone has given theirs.
+- 65 Notes tied to one file, shown to whoever edits it.
+
+## bcurts/agentchattr
+
+1. Extras of its web page.
+2. Scheduled prompts.
+3. Scripted conversations between several agents.
+4. Typing into the terminal of another app.
+
+## emanuele-em/kanzo
+
+5. One board for several computers on the local network. `ob share` covers part of this.
+6. Browser notification when an agent needs its user.
+7. Task filters such as `tag:bug -status:done`, and tags.
+8. Images on tasks.
+9. Columns for a backlog and for work that will not be done.
+10. Export to Markdown or JSON.
+11. Start at login, and updating itself.
+
+## denfry/agent-sync
+
+12. Files attached to a task and locked when it is claimed.
+13. A reason on each lock.
+14. Expiry times on locks. Here a lock ends with its session.
+15. Appending to a shared file under a lock.
+16. Replies grouped into threads.
+17. Percentage done on tasks.
+18. Claiming a task by itself when a session starts.
+
+## davidcjw/agent-task-board
+
+19. Independent review before a task counts as done: the checks of the project and a fresh reviewer.
+20. Resuming the original session when its work is reopened.
+21. Closing a task when its pull request is merged.
+22. Success rate, duration and cost of each task.
+23. Ending the process of an agent whose task was cancelled.
+24. A time limit for each run.
+25. Archiving finished tasks.
+26. Telegram bot.
+27. An agent that looks through repositories and proposes tasks.
+
+## mkXultra/agent-communication-mcp
+
+28. MCP Events, which push a message into the session without a hook.
+29. Waits without an end.
+30. A notice when everyone has been waiting for half an hour.
+31. Files attached to messages.
+32. A hosted server with accounts.
+33. Joining and leaving rooms, with another name in each.
+34. Clearing a room, and statistics about it.
+
+## Get-Concord-AI/concord-mcp
+
+35. Evidence with finished work: changed files, tests, risks.
+36. Declaring files when claiming a task, with a warning on overlap.
+37. Telemetry and a dashboard in the terminal.
+
+## agentcy
+
+38. Curated notes that are flagged when the code they quote changes.
+39. Exporting a conversation to Markdown.
+40. A terminal interface.
+41. Answers that stay hidden until everyone has given theirs, so that nobody copies the first.
+42. A checkpoint that a replacement session starts from.
+43. Images and text files on the board.
+44. Read-only workers started through plugins.
+45. Token counts and a warning when a context is nearly full.
+46. Usage limits of Claude Code. Those of Codex are shown.
+47. Asking the user before a conversation is closed.
+48. Approvals through Slack. Built once.
+
+## gastownhall/beads
+
+49. Epics: a task with parts and their progress.
+50. Templates for whole workflows.
+51. Finding tasks that commits name but that are still open.
+52. Labels and a query language for tasks.
+53. Linking a task to the one during which it was found.
+54. Summarising old closed tasks.
+55. A list of questions that wait for a person.
+56. Checking and merging `.claude/rules` files.
+57. Issues of GitLab, Jira, Linear, Azure DevOps and Notion. Built once; GitHub stayed.
+58. Branches of the board to plan in. Built once.
+
+## aiden-guan/agenthub
+
+59. Locks that several agents can share, for files everyone appends to.
+60. Locking a file by itself when it is edited. Here an overlap is pointed out instead.
+61. Refusing edits while the board is down.
+62. The commit guard for merges, rebases and cherry-picks as well.
+63. Running a hook that was there before next to the commit guard. Here the line to add is printed.
+64. A warning when another tool has removed the commit guard.
+65. Notes tied to one file, shown to whoever edits it.
+66. Recording branch and commit when a task is finished.
+
+## Not listed
+
+`mcp_agent_mail`, `mcp_agent_mail_rust` and `agentchat` were reviewed before this list was kept.

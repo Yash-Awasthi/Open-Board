@@ -23,54 +23,6 @@ func TestTaskHistoryOverHTTP(t *testing.T) {
 	}
 }
 
-func TestBranchesOverHTTP(t *testing.T) {
-	ts := newBoard(t)
-	branch := func(op, name string, force bool) (int, map[string]any) {
-		return do(t, ts, "POST", "/api/branches", map[string]any{"op": op, "name": name, "by": "ann", "force": force})
-	}
-	do(t, ts, "POST", "/api/tasks", map[string]any{"id": "T1", "thread": "s", "title": "x"})
-	do(t, ts, "POST", "/api/claim", map[string]any{"task_id": "T1", "agent": "bob"})
-	if code, out := branch("create", "plan", false); code != 201 {
-		t.Fatalf("create: %d %v", code, out)
-	}
-	for _, name := range []string{"plan", "default", "../x", ""} {
-		if code, _ := branch("create", name, false); code != 400 {
-			t.Errorf("create %q: %d", name, code)
-		}
-	}
-	for _, name := range []string{"none", "default"} {
-		if code, _ := branch("delete", name, true); code != 404 {
-			t.Errorf("delete %s: %d", name, code)
-		}
-	}
-	if _, out := do(t, ts, "GET", "/api/channels", nil); strings.Contains(fmt.Sprint(out), "none") {
-		t.Errorf("asking for a branch must not make a channel: %v", out)
-	}
-	do(t, ts, "POST", "/api/done?channel=plan", map[string]any{"task_id": "T1", "agent": "ann", "force": true})
-	if _, out := do(t, ts, "GET", "/api/branches", nil); len(items(out["branches"])) != 1 {
-		t.Fatalf("list: %v", out)
-	}
-	if code, out := branch("delete", "plan", false); code != 409 {
-		t.Errorf("unmerged work: %d %v", code, out)
-	}
-	code, out := branch("merge", "plan", false)
-	if code != 200 || len(items(out["stopped"])) != 1 {
-		t.Fatalf("merge: %d %v", code, out)
-	}
-	if _, out := do(t, ts, "GET", "/api/events?thread=s", nil); !strings.Contains(fmt.Sprint(out), "@bob stop work on T1") {
-		t.Errorf("bob is not told: %v", out)
-	}
-	if code, _ := branch("rebase", "plan", false); code != 400 {
-		t.Errorf("unknown op: %d", code)
-	}
-	if code, out := branch("delete", "plan", false); code != 200 {
-		t.Errorf("delete: %d %v", code, out)
-	}
-	if code, _ := branch("merge", "plan", false); code != 404 {
-		t.Errorf("deleted branch: %d", code)
-	}
-}
-
 func TestShareOverHTTP(t *testing.T) {
 	ts := newBoard(t)
 	do(t, ts, "POST", "/api/tasks", map[string]any{"id": "T1", "thread": "s", "title": "x", "project": "p"})

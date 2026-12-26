@@ -4,22 +4,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"slices"
 )
 
 // sharedMessages is how many of the latest messages a shared board carries.
 const sharedMessages = 500
-
-// ErrNotBranch reports a channel that was not made by branching another.
-var ErrNotBranch = errors.New("this is not a branch of the channel")
-
-const (
-	branchOf    = "branch_of"
-	branchSince = "branch_since"
-	// parentBase is the base that a branch shares with its parent.
-	parentBase = "parent"
-)
 
 // Share says what to merge with the board and how.
 type Share struct {
@@ -28,9 +17,8 @@ type Share struct {
 	Name string
 	// Project limits it to one repository. Empty takes the whole board.
 	Project string
-	// Messages shares what was said too; Since leaves out what is older.
+	// Messages shares what was said too.
 	Messages bool
-	Since    int64
 	Theirs   Doc
 	Dry      bool
 }
@@ -74,25 +62,13 @@ func export(tx *sql.Tx, s Share) (doc Doc, err error) {
 	if err != nil {
 		return doc, err
 	}
-	if s.Project == "" {
-		doc.Goals, err = queryAll(tx, func(r *sql.Rows) (g Goal, err error) {
-			return g, r.Scan(&g.Thread, &g.Agent, &g.Text, &g.Met, &g.Author)
-		}, `SELECT thread, agent, text, met, author FROM goals`)
-		if err != nil {
-			return doc, err
-		}
-	}
 	if s.Messages {
-		limit := -1
-		if s.Project != "" {
-			limit = sharedMessages
-		}
-		// Of a project: rooms where all work is on it.
+		// Only rooms where all work is on the project.
 		doc.Messages, err = queryAll(tx, func(r *sql.Rows) (m DocMessage, err error) {
 			return m, r.Scan(&m.Thread, &m.Actor, &m.Type, &m.Content, &m.Created)
 		}, `SELECT thread, actor_id, event_type, content, created_at FROM events
-			WHERE created_at >= ? AND (? = '' OR thread IN (SELECT thread FROM tasks GROUP BY thread HAVING MIN(project) = ? AND MAX(project) = ?))
-			ORDER BY created_at DESC, id DESC LIMIT ?`, s.Since, s.Project, s.Project, s.Project, limit)
+			WHERE thread IN (SELECT thread FROM tasks GROUP BY thread HAVING MIN(project) = ? AND MAX(project) = ?)
+			ORDER BY created_at DESC, id DESC LIMIT ?`, s.Project, s.Project, sharedMessages)
 		slices.Reverse(doc.Messages)
 	}
 	doc.sort()
@@ -152,23 +128,6 @@ func apply(tx *sql.Tx, channel string, before, after Doc) (stopped []Held, err e
 	}
 	for _, n := range notes {
 		if _, err := tx.Exec(`DELETE FROM memories WHERE project = ? AND key = ?`, n.Project, n.Key); err != nil {
-			return nil, err
-		}
-	}
-	goals := map[string]Goal{}
-	for _, g := range before.Goals {
-		goals[goalID(g)] = g
-	}
-	for _, g := range after.Goals {
-		if o, ok := goals[goalID(g)]; !ok || o != g {
-			if _, err := tx.Exec(`INSERT OR REPLACE INTO goals (thread, agent, text, met, author) VALUES (?, ?, ?, ?, ?)`, g.Thread, g.Agent, g.Text, g.Met, g.Author); err != nil {
-				return nil, err
-			}
-		}
-		delete(goals, goalID(g))
-	}
-	for _, g := range goals {
-		if _, err := tx.Exec(`DELETE FROM goals WHERE thread = ? AND agent = ?`, g.Thread, g.Agent); err != nil {
 			return nil, err
 		}
 	}
@@ -310,78 +269,4 @@ func (d *DB) Merge(channel string, s Share) (Doc, *MergeReport, error) {
 		return fail(err)
 	}
 	return outgoing, report, tx.Commit()
-}
-
-// StartBranch turns a fresh copy of parent's database into a branch of it.
-// Nobody holds anything there.
-func (d *DB) StartBranch(parent, name string) error {
-	tx, err := d.conn.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := execAll(tx, nil, `DELETE FROM file_locks`, `DELETE FROM invites`, `DELETE FROM bases`, `DELETE FROM settings`,
-		`UPDATE tasks SET state = 'queued', owner = NULL, lease_until = NULL, due_at = NULL, offered = '' WHERE state IN ('claimed', 'working')`); err != nil {
-		return err
-	}
-	if err := execAll(tx, []any{name}, `UPDATE tasks SET channel = ?`, `UPDATE events SET channel = ?`); err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`INSERT INTO settings (key, value) VALUES (?, ?), (?, ?)`, branchOf, parent, branchSince, fmt.Sprint(nowMS())); err != nil {
-		return err
-	}
-	doc, err := export(tx, Share{})
-	if err != nil {
-		return err
-	}
-	if err := setBase(tx, parentBase, doc); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-// Parent names the channel that this one is a branch of.
-func (d *DB) Parent() (string, error) {
-	var name string
-	err := d.conn.QueryRow(`SELECT value FROM settings WHERE key = ?`, branchOf).Scan(&name)
-	if errors.Is(err, sql.ErrNoRows) {
-		err = nil
-	}
-	return name, err
-}
-
-// MergeBranch merges branch into d, its parent. The branch takes in what the
-// parent has become first, so afterwards both are the same.
-func (d *DB) MergeBranch(channel string, branch *DB, branchChannel string, dry bool) (*MergeReport, error) {
-	parent, err := branch.Parent()
-	if err != nil {
-		return nil, err
-	}
-	if parent != channel {
-		return nil, ErrNotBranch
-	}
-	share := Share{Name: parentBase, Messages: true, Dry: dry}
-	if err := branch.conn.QueryRow(`SELECT CAST(value AS INTEGER) FROM settings WHERE key = ?`, branchSince).Scan(&share.Since); err != nil {
-		return nil, err
-	}
-	tx, err := d.conn.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	if share.Theirs, err = export(tx, share); err != nil {
-		return nil, err
-	}
-	before := share.Theirs
-	merged, report, err := branch.Merge(branchChannel, share)
-	if err != nil || dry {
-		return report, err
-	}
-	if report.Stopped, err = apply(tx, channel, before, merged); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return report, branch.SetBase(parentBase, merged)
 }

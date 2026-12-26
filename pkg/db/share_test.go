@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-	"time"
 )
 
 func freshBoard(t *testing.T) *DB {
@@ -315,57 +314,5 @@ func TestBadBoardsAreRefused(t *testing.T) {
 	doc := with(func(t *DocTask) { t.Title = "red\x1b[31m\nline" })
 	if err := doc.Check(); err != nil || doc.Tasks[0].Title != "red[31m line" {
 		t.Errorf("terminal codes are dropped: %q %v", doc.Tasks[0].Title, err)
-	}
-}
-
-func TestBranchAndMerge(t *testing.T) {
-	d := freshBoard(t)
-	addTask(t, d, "s.T1", "one", "", "ann")
-	if _, err := d.ClaimTask("s.T1", "ann", 60); err != nil {
-		t.Fatal(err)
-	}
-	file := filepath.Join(t.TempDir(), "board.sqlite")
-	if err := d.SnapshotTo(file); err != nil {
-		t.Fatal(err)
-	}
-	b, err := OpenFile(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer b.Close()
-	if err := b.StartBranch("c", "plan"); err != nil {
-		t.Fatal(err)
-	}
-	if got, _ := b.GetTask("s.T1"); got.State != StateQueued || got.Owner != nil || got.Channel != "plan" {
-		t.Errorf("nobody holds anything in a branch: %+v", got)
-	}
-	if _, err := d.MergeBranch("c", d, "c", false); !errors.Is(err, ErrNotBranch) {
-		t.Errorf("a plain channel: %v", err)
-	}
-	time.Sleep(2 * time.Millisecond)
-	addTask(t, b, "s.T2", "planned", "", "ann")
-	addTask(t, d, "s.T2", "meanwhile", "", "bob")
-	if err := b.SetGoal(Goal{Thread: "s", Text: "ship", Author: "ann"}); err != nil {
-		t.Fatal(err)
-	}
-	if report, err := d.MergeBranch("c", b, "plan", true); err != nil || len(report.Sent) != 2 || len(titles(t, d)) != 2 {
-		t.Fatalf("dry: %+v %v", report, err)
-	}
-	if _, err := d.MergeBranch("c", b, "plan", false); err != nil {
-		t.Fatal(err)
-	}
-	for _, board := range []*DB{d, b} {
-		if got := titles(t, board); got["s.T2"] != "meanwhile" || got["s.T2-2"] != "planned" {
-			t.Errorf("after the merge: %v", got)
-		}
-	}
-	if held, _ := d.GetTask("s.T1"); held.State != StateClaimed || *held.Owner != "ann" {
-		t.Errorf("work in hand goes on: %+v", held)
-	}
-	if goals, _ := d.Goals(); len(goals) != 1 {
-		t.Errorf("goals: %+v", goals)
-	}
-	if report, err := d.MergeBranch("c", b, "plan", false); err != nil || len(report.Sent)+len(report.Received) != 0 {
-		t.Errorf("a second merge: %+v %v", report, err)
 	}
 }

@@ -120,61 +120,6 @@ func (s *Store) RunBackups(ctx context.Context) {
 	}
 }
 
-// Branch copies a channel into a new one.
-func (s *Store) Branch(parent, name string) (*db.DB, error) {
-	if !ValidChannel(name) {
-		return nil, badRequest("a branch name holds letters, digits, dot, dash or underscore")
-	}
-	from, err := s.Get(parent)
-	if err != nil {
-		return nil, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	dir := filepath.Join(s.dir, name)
-	if _, err := os.Stat(dir); err == nil {
-		return nil, badRequest("%s already exists", name)
-	}
-	// It becomes a channel only once it is complete.
-	tmp := filepath.Join(s.dir, ".branch-"+name)
-	defer os.RemoveAll(tmp)
-	file := filepath.Join(tmp, "board.sqlite")
-	if err := from.SnapshotTo(file); err != nil {
-		return nil, err
-	}
-	d, err := db.OpenFile(file)
-	if err != nil {
-		return nil, err
-	}
-	if err := errors.Join(d.StartBranch(parent, name), d.Close()); err != nil {
-		return nil, err
-	}
-	if err := os.Rename(tmp, dir); err != nil {
-		return nil, err
-	}
-	d, err = db.Open(s.dir, name)
-	if err == nil {
-		s.dbs[name] = d
-	}
-	return d, err
-}
-
-// Drop deletes a channel for good.
-func (s *Store) Drop(name string) error {
-	if !ValidChannel(name) {
-		return badRequest("invalid channel %q", name)
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if d, ok := s.dbs[name]; ok {
-		delete(s.dbs, name)
-		if err := d.Close(); err != nil {
-			return err
-		}
-	}
-	return os.RemoveAll(filepath.Join(s.dir, name))
-}
-
 // Channels lists channels on disk plus any opened in memory, sorted.
 func (s *Store) Channels() []string {
 	seen := map[string]bool{}

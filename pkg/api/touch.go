@@ -1,6 +1,7 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -25,21 +26,27 @@ type edits struct {
 
 type fileEdits struct {
 	path string
-	by   map[string]time.Time
+	by   map[string]edit
 	told map[[2]string]bool // reader and editor
 }
 
+type edit struct {
+	at  time.Time
+	key string // of the file itself, which differs between worktrees
+}
+
 // record notes that agent changes path, and returns those among running who did
-// lately too and whom agent has not heard about.
-func (e *edits) record(channel, path, key, agent string, running map[string]bool, now time.Time) map[string]time.Time {
+// lately too and whom agent has not heard about. The versions of a file in
+// several worktrees share a twin key.
+func (e *edits) record(channel, path, key, twin, agent string, running map[string]bool, now time.Time) map[string]edit {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.files == nil {
 		e.files = map[string]*fileEdits{}
 	}
 	for k, f := range e.files {
-		for name, at := range f.by {
-			if now.Sub(at) > editRecent {
+		for name, last := range f.by {
+			if now.Sub(last.at) > editRecent {
 				delete(f.by, name)
 			}
 		}
@@ -47,17 +54,21 @@ func (e *edits) record(channel, path, key, agent string, running map[string]bool
 			delete(e.files, k)
 		}
 	}
-	f := e.files[channel+"/"+key]
-	if f == nil {
-		f = &fileEdits{path: path, by: map[string]time.Time{}, told: map[[2]string]bool{}}
-		e.files[channel+"/"+key] = f
+	shared := key
+	if twin != "" {
+		shared = twin
 	}
-	f.by[agent] = now
-	news := map[string]time.Time{}
-	for name, at := range f.by {
+	f := e.files[channel+"/"+shared]
+	if f == nil {
+		f = &fileEdits{path: path, by: map[string]edit{}, told: map[[2]string]bool{}}
+		e.files[channel+"/"+shared] = f
+	}
+	f.by[agent] = edit{now, key}
+	news := map[string]edit{}
+	for name, last := range f.by {
 		if pair := [2]string{agent, name}; name != agent && running[name] && !f.told[pair] {
 			f.told[pair] = true
-			news[name] = at
+			news[name] = last
 		}
 	}
 	return news
@@ -72,9 +83,9 @@ func (e *edits) latest(channel string, now time.Time) map[string]string {
 		if !strings.HasPrefix(k, channel+"/") {
 			continue
 		}
-		for name, at := range f.by {
-			if now.Sub(at) <= editRecent && at.After(when[name]) {
-				names[name], when[name] = filepath.Base(f.path), at
+		for name, last := range f.by {
+			if now.Sub(last.at) <= editRecent && last.at.After(when[name]) {
+				names[name], when[name] = filepath.Base(f.path), last.at
 			}
 		}
 	}
@@ -85,6 +96,10 @@ type touched struct {
 	Path  string `json:"path"`
 	Agent string `json:"agent"`
 	Ago   int    `json:"ago,omitempty"` // seconds
+	// Elsewhere means their version, in another worktree of the repository; they
+	// may also have it locked there.
+	Elsewhere bool `json:"elsewhere,omitempty"`
+	Locked    bool `json:"locked,omitempty"`
 }
 
 // handleTouch answers a session that is about to change files: who has locked
@@ -181,8 +196,30 @@ func (s *Server) handleTouch(w http.ResponseWriter, r *http.Request) {
 	if len(locked) == 0 && !req.LocksOnly {
 		now := time.Now()
 		for _, f := range files {
-			for name, at := range s.edits.record(channel, f.path, f.key, self, running, now) {
-				also = append(also, touched{Path: f.path, Agent: name, Ago: int(now.Sub(at).Seconds())})
+			twin := locks.Twin(f.path)
+			var there []touched
+			for name, last := range s.edits.record(channel, f.path, f.key, twin, self, running, now) {
+				t := touched{Path: f.path, Agent: name, Ago: int(now.Sub(last.at).Seconds()), Elsewhere: last.key != f.key}
+				if t.Elsewhere {
+					there = append(there, t)
+				} else {
+					also = append(also, t)
+				}
+			}
+			for _, l := range held {
+				if twin == "" {
+					break
+				}
+				if their := locks.Twin(l.FilePath); their == "" || !locks.Covers(their, twin) {
+					continue
+				}
+				about := fmt.Sprintf("%s/%s twin %s %s", channel, self, l.OwnerAgent, twin)
+				if _, again := s.told.LoadOrStore(about, true); !again {
+					there = append(there, touched{Path: f.path, Agent: l.OwnerAgent, Elsewhere: true, Locked: true})
+				}
+			}
+			if len(there) > 0 && !locks.Ignored(f.path) {
+				also = append(also, there...)
 			}
 		}
 		out["also"] = also

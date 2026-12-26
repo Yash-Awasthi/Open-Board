@@ -1,3 +1,4 @@
+// Package tracker reads and writes the issues of a GitHub repository.
 package tracker
 
 import (
@@ -9,8 +10,52 @@ import (
 	"strings"
 )
 
+// Issue is one entry of a tracker.
+type Issue struct {
+	Key      string // what the tracker calls it
+	Link     string
+	Title    string
+	Text     string
+	Priority *int // 0, the most urgent, to 3; nil when it says nothing
+	Closed   bool
+}
+
+// Query narrows a list of open issues.
+type Query struct {
+	Label string
+	Limit int
+}
+
+// Tracker is one project in one tracker.
+type Tracker interface {
+	// Open lists the open issues, and whether there are more than the limit.
+	Open(ctx context.Context, q Query) (list []Issue, more bool, err error)
+	Get(ctx context.Context, key string) (Issue, error)
+	Create(ctx context.Context, title, text string) (Issue, error)
+	Close(ctx context.Context, key string) error
+	// Key takes the key out of the address of an issue in this project.
+	Key(link string) (key string, ok bool)
+	// String names the project, for people.
+	String() string
+}
+
+// GitHub returns the issues of a repository, given as owner/repo.
+func GitHub(repo string) (Tracker, error) {
+	if strings.Count(repo, "/") != 1 || strings.ContainsAny(repo, " ?#") {
+		return nil, errors.New("name the repository with --repo owner/repo")
+	}
+	return &github{repo: repo}, nil
+}
+
 // github goes through the gh program, which the user has signed in to.
 type github struct{ repo string }
+
+func excerpt(data []byte) string {
+	s := []rune(strings.Join(strings.Fields(string(data)), " "))
+	return string(s[:min(len(s), 200)])
+}
+
+func level(n int) *int { return &n }
 
 var runGH = func(ctx context.Context, stdin string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "gh", args...)
@@ -131,5 +176,7 @@ func (g *github) Key(link string) (string, bool) {
 	if len(link) < len(prefix) || !strings.EqualFold(link[:len(prefix)], prefix) {
 		return "", false
 	}
-	return number(after(link[len(prefix):], ""))
+	key, _, _ := strings.Cut(strings.ReplaceAll(link[len(prefix):], "?", "#"), "#")
+	_, err := strconv.Atoi(key)
+	return key, err == nil
 }

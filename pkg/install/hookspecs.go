@@ -100,9 +100,7 @@ var hookSpecs = map[string]hookSpec{
 				"PreToolUse":   {group(claudeTools, command(5, run))},
 				// From a permission prompt until the tool has run, it reads nothing.
 				"Notification": {group("permission_prompt", later)},
-				// Asks the user in Slack too, if that is set up.
-				"PermissionRequest": {group("Bash|PowerShell", command(330, run))},
-				"PostToolUse":       {group(claudeTools, later)},
+				"PostToolUse":  {group(claudeTools, later)},
 			}
 		},
 	},
@@ -120,7 +118,7 @@ var hookSpecs = map[string]hookSpec{
 				"Stop":              {group("", command(5, run)), group("", wake)},
 				"SessionStart":      {group("compact", command(5, run))},
 				"PreToolUse":        {group(codexTools, command(5, run))},
-				"PermissionRequest": {group("", command(330, run))},
+				"PermissionRequest": {group("", command(5, run))},
 			}
 		},
 	},

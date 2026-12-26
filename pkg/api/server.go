@@ -45,7 +45,6 @@ type Server struct {
 	Supervisor *agents.Supervisor
 	Connectors *connectors.Manager
 	Station    *station.Station
-	Approver   Approver // nil unless Slack is set up
 	Log        Logger
 	// MCP, when set, serves Streamable HTTP MCP at /mcp.
 	MCP http.Handler
@@ -55,6 +54,8 @@ type Server struct {
 	waiting map[string]int // agents blocked on their inbox, by channel/agent
 	now     func() time.Time
 	edits   edits
+	line    lockLine
+	told    sync.Map // things said once, by channel, reader and subject
 
 	postMu sync.Mutex
 	postCh chan struct{} // closed and replaced on every post; wakes inbox long-polls
@@ -160,7 +161,6 @@ func (s *Server) Handler(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/tasks/history", s.handleTaskHistory)
 	mux.HandleFunc("/api/tasks/link", s.handleTaskLink)
 	mux.HandleFunc("/api/issues", s.handleIssues)
-	mux.HandleFunc("/api/branches", s.handleBranches)
 	mux.HandleFunc("/api/share", s.handleShare)
 	mux.HandleFunc("/api/memories", s.handleMemories)
 	mux.HandleFunc("/api/claim", s.handleClaim)
@@ -181,7 +181,6 @@ func (s *Server) Handler(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/receipts", s.handleReceipts)
 	mux.HandleFunc("/api/run", s.handleRun)
 	mux.HandleFunc("/api/members", s.handleMembers)
-	mux.HandleFunc("/api/approve", s.handleApprove)
 	mux.HandleFunc("/api/join", s.handleJoin)
 	mux.HandleFunc("/api/connectors", s.handleConnectors)
 	mux.HandleFunc("/api/connectors/tools", s.handleConnectorTools)
@@ -276,7 +275,7 @@ func writeBoardErr(w http.ResponseWriter, err error) {
 		writeErr(w, be.code, be.msg)
 	case errors.As(err, &held):
 		writeErr(w, http.StatusConflict, held.Error())
-	case errors.Is(err, db.ErrNoMember), errors.Is(err, db.ErrBadInvite), errors.Is(err, db.ErrNotBranch):
+	case errors.Is(err, db.ErrNoMember), errors.Is(err, db.ErrBadInvite):
 		writeErr(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, db.ErrNameTaken), errors.Is(err, db.ErrStillThere), errors.Is(err, db.ErrMemoryFull):
 		writeErr(w, http.StatusConflict, err.Error())
@@ -692,6 +691,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		writeBoardErr(w, err)
 		return
 	}
+	parsed.Mentions = members(d, parsed.Mentions, actor)
 	retired := follow(d, parsed.Mentions)
 
 	warnings := []string{}
@@ -1190,7 +1190,7 @@ func (s *Server) createTask(d *db.DB, channel string, req taskRequest) (*db.Task
 	if task.Assignee, err = assignee(req.For); err != nil {
 		return nil, err
 	}
-	if task.Assignee != "" {
+	if task.Assignee != "" && !db.IsGroup(task.Assignee) {
 		if task.Assignee, err = member(d, task.Assignee); err != nil {
 			return nil, err
 		}
@@ -1677,6 +1677,8 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 			Session string `json:"session"`
 			HostPID int    `json:"host_pid"`
 			Folder  string `json:"folder"`
+			// Remote marks a website. It gets that role unless it has another.
+			Remote bool `json:"remote"`
 		}
 		if !decodeBody(w, r, &req) {
 			return
@@ -1702,6 +1704,12 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 		if err := d.BindAgent(req.Name, req.Session, req.HostPID, req.Folder); err != nil {
 			writeBoardErr(w, err)
 			return
+		}
+		if now, err := d.GetAgent(req.Name); req.Remote && err == nil && now.Role == "" {
+			if err := d.SetRole(req.Name, db.RoleWeb); err != nil {
+				writeBoardErr(w, err)
+				return
+			}
 		}
 		agent := db.Agent{Name: req.Name, Capabilities: req.Caps, PID: req.PID, State: "idle", LastSeen: s.now().UTC()}
 		s.Broadcast(envelope{Channel: channel, Type: "agent.joined", Agent: &agent})

@@ -127,13 +127,20 @@ func (s *Server) tryNext(d *db.DB, want nextTask) (*db.Task, error) {
 	if err != nil {
 		return nil, err
 	}
+	role := ""
+	if me, err := d.GetAgent(want.agent); err == nil && db.IsGroup(me.Role) {
+		role = me.Role
+	}
 	slices.Reverse(list) // oldest first
 	slices.SortStableFunc(list, func(a, b db.Task) int { return a.Priority - b.Priority })
-	var waiting, others, elsewhere int
+	var waiting, others, elsewhere, larger int
 	for _, t := range list {
 		switch {
-		case t.Assignee != "" && !strings.EqualFold(t.Assignee, want.agent):
+		case t.Assignee != "" && !strings.EqualFold(t.Assignee, want.agent) && t.Assignee != role:
 			others++
+			continue
+		case t.Assignee == "" && role != "":
+			larger++ // for whoever can do more
 			continue
 		case want.thread == "" && want.project != "" && t.Project != "" && t.Project != want.project && t.Assignee == "":
 			elsewhere++
@@ -156,7 +163,7 @@ func (s *Server) tryNext(d *db.DB, want nextTask) (*db.Task, error) {
 	for _, left := range []struct {
 		n    int
 		what string
-	}{{waiting, "queued but waiting on others"}, {others, "meant for someone else"}, {elsewhere, "in other projects"}} {
+	}{{waiting, "queued but waiting on others"}, {others, "meant for someone else"}, {elsewhere, "in other projects"}, {larger, "not meant for " + role}} {
 		if left.n > 0 {
 			msg += fmt.Sprintf("; %d %s", left.n, left.what)
 		}
@@ -196,6 +203,7 @@ func (s *Server) tell(d *db.DB, channel string, t *db.Task, to []string, actor, 
 			mentions = append(mentions, "@"+name)
 		}
 	}
+	mentions = members(d, mentions, actor)
 	event, err := d.AppendEvent(channel, t.Thread, actor, verb, text, mentions, "")
 	if err != nil {
 		s.logf("task note failed: %v", err)
@@ -268,7 +276,7 @@ func decodeNote(w http.ResponseWriter, r *http.Request, d *db.DB) (req noteReque
 		return req, "", false
 	}
 	to, err := assignee(req.For)
-	if err == nil && to != "" {
+	if err == nil && to != "" && !db.IsGroup(to) {
 		to, err = member(d, to)
 	}
 	if err == nil {

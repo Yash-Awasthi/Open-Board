@@ -21,7 +21,6 @@ type Doc struct {
 	Format   int          `json:"format"`
 	Tasks    []DocTask    `json:"tasks"`
 	Notes    []DocNote    `json:"notes,omitempty"`
-	Goals    []Goal       `json:"goals,omitempty"`
 	Messages []DocMessage `json:"messages,omitempty"`
 }
 
@@ -287,7 +286,6 @@ func merge(base, ours, theirs Doc) (Doc, []string) {
 		})
 	}
 	out.Notes = mergeSet(base.Notes, ours.Notes, theirs.Notes, noteID, func(n DocNote) string { return n.Text }, &conflicts)
-	out.Goals = mergeSet(base.Goals, ours.Goals, theirs.Goals, goalID, func(g Goal) string { return g.Text }, &conflicts)
 
 	seen := map[DocMessage]bool{}
 	for _, m := range append(slices.Clone(theirs.Messages), ours.Messages...) {
@@ -302,7 +300,6 @@ func merge(base, ours, theirs Doc) (Doc, []string) {
 }
 
 func noteID(n DocNote) string { return "note " + n.Key + " " + n.Project }
-func goalID(g Goal) string    { return strings.TrimSpace("goal of " + g.Thread + " " + g.Agent) }
 
 // mergeSet merges what can also be deleted. A change wins over a deletion. Of two
 // changes ours stays, as nothing says which is later.
@@ -342,7 +339,6 @@ func mergeSet[T comparable](base, ours, theirs []T, id func(T) string, text func
 func (doc *Doc) sort() {
 	slices.SortFunc(doc.Tasks, func(a, b DocTask) int { return cmp.Compare(a.ID, b.ID) })
 	slices.SortFunc(doc.Notes, func(a, b DocNote) int { return cmp.Compare(noteID(a), noteID(b)) })
-	slices.SortFunc(doc.Goals, func(a, b Goal) int { return cmp.Compare(goalID(a), goalID(b)) })
 	slices.SortStableFunc(doc.Messages, func(a, b DocMessage) int { return cmp.Compare(a.Created, b.Created) })
 }
 
@@ -374,7 +370,6 @@ func Diff(a, b Doc) []string {
 		}
 	}
 	out = append(out, diffSet(a.Notes, b.Notes, noteID)...)
-	out = append(out, diffSet(a.Goals, b.Goals, goalID)...)
 	if n := len(newMessages(a, b)); n > 0 {
 		out = append(out, fmt.Sprintf("+ %d messages", n))
 	}

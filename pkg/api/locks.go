@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -17,23 +19,53 @@ import (
 // since a holder that crashes announces nothing.
 const lockRecheck = 5 * time.Second
 
-// acquireLock takes a lock, waiting up to wait for a holder to let go. A lock
+// tellHolder is how long someone waits before the holder hears of it.
+const tellHolder = 3 * time.Second
+
+// acquireLock takes a lock, waiting up to wait for a holder to let go. Whoever
+// came first gets it first, and a wait that could never end is refused. A lock
 // whose holder's session has closed is taken over at once.
 func (s *Server) acquireLock(ctx context.Context, d *db.DB, channel, path, task, agent string, wait time.Duration) (*db.FileLock, error) {
 	locker := locks.New(d)
-	deadline := time.Now().Add(wait)
+	start := time.Now()
+	deadline := start.Add(wait)
+	full, key, err := locks.CanonicalPath(path)
+	if err != nil {
+		return nil, err
+	}
+	var place *lockWait
+	got := false
+	if wait > 0 {
+		place = s.line.join(channel, key, full, agent)
+		defer func() {
+			s.line.leave(place, got)
+			s.notifyPost() // the next in line may have been held up by this one
+		}()
+	}
+	told := false
 	for waited := false; ; waited = true {
 		signal := s.postSignal()
-		lock, err := locker.Acquire(path, task, agent)
+		var lock *db.FileLock
+		first := s.line.ahead(channel, key, agent)
+		if first != nil && s.holds(d, agent, key) {
+			first = nil
+		}
+		if first != nil {
+			err = &boardError{code: http.StatusConflict, msg: fmt.Sprintf("%s waits for %s ahead of you", first.agent, first.path)}
+		} else {
+			lock, err = locker.Acquire(path, task, agent)
+		}
+		got = err == nil
 		if err == nil && waited && ctx.Err() != nil {
 			_, _ = locker.Release(path, agent, false) // nobody is left to hold it
+			got = false
 			return nil, ctx.Err()
 		}
 		var held *locks.HeldError
-		if err == nil || !errors.As(err, &held) || held.Holder == nil {
+		if first == nil && (err == nil || !errors.As(err, &held) || held.Holder == nil) {
 			return lock, err
 		}
-		if s.abandoned(d, held.Holder.OwnerAgent) {
+		if first == nil && s.abandoned(d, held.Holder.OwnerAgent) {
 			if ok, rerr := locker.Release(held.Holder.FilePath, held.Holder.OwnerAgent, false); rerr != nil {
 				return nil, rerr
 			} else if ok {
@@ -46,6 +78,22 @@ func (s *Server) acquireLock(ctx context.Context, d *db.DB, channel, path, task,
 		if remaining <= 0 {
 			return nil, err
 		}
+		by := ""
+		if first != nil {
+			by = first.agent
+		} else {
+			by = held.Holder.OwnerAgent
+		}
+		if theirs := s.line.blocked(place, by); theirs != "" {
+			return nil, &boardError{code: http.StatusConflict, msg: fmt.Sprintf("%s; waiting would never end, as %s waits for %s and you are in the way: release that first", err, by, theirs)}
+		}
+		if first == nil && !told && time.Since(start) >= tellHolder {
+			told = true
+			about := fmt.Sprintf("%s/%s wait %s %s %d", channel, by, agent, key, held.Holder.AcquiredAt.UnixMilli())
+			if _, again := s.told.LoadOrStore(about, true); !again {
+				s.announce(d, channel, fmt.Sprintf("@%s @%s is waiting for your lock on %s; release it if you are done", by, agent, held.Holder.FilePath))
+			}
+		}
 		timer := time.NewTimer(min(remaining, lockRecheck))
 		select {
 		case <-signal:
@@ -56,6 +104,12 @@ func (s *Server) acquireLock(ctx context.Context, d *db.DB, channel, path, task,
 		}
 		timer.Stop()
 	}
+}
+
+// holds reports whether agent already has what key asks for.
+func (s *Server) holds(d *db.DB, agent, key string) bool {
+	list, err := d.ListLocks()
+	return err == nil && slices.ContainsFunc(list, func(l db.FileLock) bool { return l.OwnerAgent == agent && locks.Covers(l.Key, key) })
 }
 
 // abandoned reports whether agent was an MCP session whose process is gone. A
