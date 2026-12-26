@@ -98,6 +98,8 @@ func run(argv []string) int {
 		return cmdMember(g, cmd, rest)
 	case "notes":
 		return cmdNotes(g, rest)
+	case "wake":
+		return cmdWake(rest)
 	case "history":
 		return cmdHistory(g, rest)
 	case "share":
@@ -175,6 +177,7 @@ usage:
   ob retire <agent> [reason...]               # its tasks go back to the queue; ob restore <agent> undoes it
   ob invite <name> [--lead] [--room <room>] [--replace] [what to do...]   # prints a join code for a chat
   ob notes                                    # what sessions in this repository start with
+  ob wake <agent> on [--in <folder>] | off | list   # start a closed CLI agent when someone writes to it
   ob history <task-id>                        # every change to a task
   ob share [--dry-run] [--messages] [--create]   # merge this repository's tasks and notes with other machines, over its remote
   ob issues pull|push ...                     # exchange tasks with GitHub issues; ob issues shows how
@@ -436,6 +439,7 @@ func cmdServe(g global, args []string) int {
 		return fail(err)
 	}
 	launcher := wake.NewLauncher(wakeConfig, registry, store.Dir())
+	launcher.Follow(configPath)
 	cloudConfig := cloud.FromEnv()
 
 	srv := api.NewServer(store, *channel)

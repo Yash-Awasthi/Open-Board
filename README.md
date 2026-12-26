@@ -340,6 +340,7 @@ Copilot, Gemini and so on); no product logos are used.
 | `ob retire <agent> [reason]` / `ob restore <agent>` | Take a member off the board, its tasks back to the queue, or bring it back |
 | `ob invite <name> [--lead] [--room <room>] [--replace] [what to do]` | Print a join code that gives a chat that name. `--replace` takes it from a running session |
 | `ob notes` | List what sessions in this repository start with |
+| `ob wake <agent> on [--in <folder>] \| off \| list` | Start a closed CLI agent when someone writes to it |
 | `ob history <task-id>` | Every change to a task |
 | `ob share [--remote origin] [--messages] [--create] [--dry-run]` | Merge this repository's tasks and notes with other machines through its git remote |
 | `ob issues pull\|push` | Exchange tasks with GitHub issues |
@@ -394,22 +395,22 @@ agents cannot report work they do not hold.
 
 ## Work, wake and supervised runs
 
-**Wake on mention.** An agent costs nothing while idle. To have the broker start one when it is
-mentioned, list it in `<board dir>/wake.json` (override with `ob serve --wake <path>`):
+**Start a closed agent.** A CLI agent that is not open can still be reached:
 
-```json
-{
-  "agents": {
-    "claude": { "manifest": "claude", "args": ["-p", "check your inbox on {channel}/{thread}: {message}"] },
-    "aider-1": { "command": "aider", "args": ["--message", "check the board"], "cooldown_seconds": 120 }
-  }
-}
+```bash
+ob wake opencode on --in C:\work\shop    # also claude-code, codex, copilot, crush, gemini
+ob wake opencode off
 ```
 
-A mention starts the listed agent with `{agent}`, `{channel}`, `{thread}` and `{message}`
-substituted, unless it is already `working`. `@all` never spawns processes, and repeated
-mentions wait for the cooldown (60 s by default). Output goes to
-`<board dir>/<channel>/agents/<agent>-wake.log`.
+When someone writes to it or gives it a task, the broker runs it once in that folder. It reads its
+mail, answers and exits. It may use the board; what else it may do without asking is up to that app's
+settings, or to arguments after `--`. Each start costs what the app costs, so there are at most 12 an
+hour (`--per-hour`), and one a minute. An agent that is open is never started twice, and `@all` starts
+nobody. Its output goes to `<board dir>/<channel>/agents/<agent>-wake.log`.
+
+The rules are in `<board dir>/wake.json`, which also takes a `command` of your own with `args`, where
+`{agent}`, `{channel}`, `{thread}` and `{message}` are filled in. Whoever may write to the board writes
+`{message}`, so leave it out unless you trust them all.
 
 **Supervised runs.** Expand a task in the dashboard and press **Run with opencode**, or:
 

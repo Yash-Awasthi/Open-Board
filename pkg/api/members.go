@@ -55,16 +55,23 @@ func member(d *db.DB, name string) (string, error) {
 const groupLife = 7 * 24 * time.Hour
 
 // inGroup names the agents with a role that are running, or, for a website, were
-// here lately.
+// here lately. If there are none, it names one that was here and is closed, as a
+// message may start it or wait for it.
 func inGroup(d *db.DB, role string) (names []string) {
 	list, err := d.ListAgents()
 	if err != nil {
 		return nil
 	}
+	closed := db.Agent{}
 	for _, a := range list {
 		if a.Role == role && !a.Retired && (a.PID > 0 && agents.Alive(a.PID) || a.PID <= 0 && time.Since(a.LastSeen) < groupLife) {
 			names = append(names, a.Name)
+		} else if a.Role == role && !a.Retired && a.LastSeen.After(closed.LastSeen) {
+			closed = a
 		}
+	}
+	if len(names) == 0 && closed.Name != "" {
+		names = append(names, closed.Name)
 	}
 	return names
 }

@@ -162,10 +162,11 @@ func (s *Server) announce(d *db.DB, channel, text string) {
 var quietAfter = 10 * time.Minute
 
 // absent lists the mentioned agents nobody is running, those that never joined,
-// and those running but not reading their mail, unless this board starts agents
-// on a mention. People come and go unseen, so "human" never counts.
+// and those running but not reading their mail. Whom a message starts does not
+// count as absent, and neither does "human": people come and go unseen.
 func (s *Server) absent(d *db.DB, mentions []string) (away, unknown, quiet []string) {
-	if len(mentions) == 0 || s.Wake != nil && s.Wake.Enabled() {
+	mentions = slices.DeleteFunc(slices.Clone(mentions), s.starts)
+	if len(mentions) == 0 {
 		return nil, nil, nil
 	}
 	list, err := d.ListAgents()
@@ -196,6 +197,11 @@ func (s *Server) absent(d *db.DB, mentions []string) (away, unknown, quiet []str
 		}
 	}
 	return away, unknown, quiet
+}
+
+// starts reports whether a mention starts whom it names.
+func (s *Server) starts(mention string) bool {
+	return s.Wake.Starts(strings.TrimPrefix(mention, "@"))
 }
 
 // startWaiting marks agent as blocked on its inbox until the returned func runs.

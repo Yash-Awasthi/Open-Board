@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,9 @@ type Agent struct {
 	Command         string   `json:"command,omitempty"`
 	Args            []string `json:"args,omitempty"`
 	CooldownSeconds int      `json:"cooldown_seconds,omitempty"`
+	// Dir is the folder a command runs in, and PerHour how often it may start.
+	Dir     string `json:"dir,omitempty"`
+	PerHour int    `json:"per_hour,omitempty"`
 }
 
 // Config maps an agent name to how it starts.
@@ -56,6 +60,21 @@ func Load(path string) (*Config, error) {
 	return cfg, nil
 }
 
+// Save writes the config, replacing the file at once so that no reader sees half.
+func (c *Config) Save(path string) error {
+	data, err := json.MarshalIndent(c, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	if err := os.WriteFile(path+".tmp", append(data, '\n'), 0o600); err != nil {
+		return err
+	}
+	return os.Rename(path+".tmp", path)
+}
+
 func normalize(name string) string {
 	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(name), "@"))
 }
@@ -79,18 +98,60 @@ type Launcher struct {
 	// be supervised and their tasks requeued after a failure.
 	Supervisor *agents.Supervisor
 
-	mu   sync.Mutex
-	last map[string]time.Time
+	mu     sync.Mutex
+	last   map[string]time.Time
+	starts map[string][]time.Time // in the past hour
+
+	path string // of the file cfg came from, if it is followed
+	read time.Time
+}
+
+// Follow makes the launcher take over changes to the config file at path.
+func (l *Launcher) Follow(path string) {
+	l.path = path
+	if info, err := os.Stat(path); err == nil {
+		l.read = info.ModTime()
+	}
+}
+
+// config is the present one. A file that cannot be read changes nothing.
+func (l *Launcher) config() *Config {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.path == "" {
+		return l.cfg
+	}
+	info, err := os.Stat(l.path)
+	if err != nil || info.ModTime().Equal(l.read) {
+		return l.cfg
+	}
+	if cfg, err := Load(l.path); err == nil {
+		l.cfg, l.read = cfg, info.ModTime()
+	}
+	return l.cfg
+}
+
+// Starts reports whether a message to name can start it.
+func (l *Launcher) Starts(name string) bool {
+	if l == nil {
+		return false
+	}
+	_, ok := l.config().Rule(name)
+	return ok
 }
 
 // NewLauncher builds a launcher. dir is the board directory that holds logs.
 func NewLauncher(cfg *Config, registry *agents.Registry, dir string) *Launcher {
-	return &Launcher{cfg: cfg, registry: registry, dir: dir, clock: time.Now, last: map[string]time.Time{}}
+	return &Launcher{cfg: cfg, registry: registry, dir: dir, clock: time.Now, last: map[string]time.Time{}, starts: map[string][]time.Time{}}
 }
 
 // Enabled reports whether any wake rule exists.
 func (l *Launcher) Enabled() bool {
-	return l != nil && l.cfg != nil && len(l.cfg.Agents) > 0
+	if l == nil {
+		return false
+	}
+	cfg := l.config()
+	return cfg != nil && len(cfg.Agents) > 0
 }
 
 // Wake starts an agent for a mention. It returns false when no rule matches or
@@ -100,7 +161,7 @@ func (l *Launcher) Wake(agentName, channel, thread, message string) (bool, error
 	if !l.Enabled() {
 		return false, nil
 	}
-	rule, ok := l.cfg.Rule(agentName)
+	rule, ok := l.config().Rule(agentName)
 	if !ok {
 		return false, nil
 	}
@@ -116,7 +177,13 @@ func (l *Launcher) Wake(agentName, channel, thread, message string) (bool, error
 		l.mu.Unlock()
 		return false, nil
 	}
-	l.last[name] = now
+	recent := slices.DeleteFunc(l.starts[name], func(at time.Time) bool { return now.Sub(at) >= time.Hour })
+	if rule.PerHour > 0 && len(recent) >= rule.PerHour {
+		l.starts[name] = recent
+		l.mu.Unlock()
+		return false, nil
+	}
+	l.last[name], l.starts[name] = now, append(recent, now)
 	l.mu.Unlock()
 
 	vars := map[string]string{
@@ -160,6 +227,7 @@ func (l *Launcher) Wake(agentName, channel, thread, message string) (bool, error
 	fmt.Fprintf(logFile, "\n--- %s wake for %s/%s ---\n", now.Format(time.RFC3339), channel, thread)
 
 	cmd := exec.Command(command, args...)
+	cmd.Dir = rule.Dir
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {

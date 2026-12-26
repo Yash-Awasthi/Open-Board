@@ -1576,7 +1576,8 @@ func (s *Server) maybeWake(d *db.DB, channel, thread string, mentions []string, 
 		if now, err := d.Standing(name, 0); err == nil && now.Retired {
 			continue
 		}
-		if agent, err := d.GetAgent(name); err == nil && agent.State == "working" {
+		// A session that is open gets its mail itself; a second one would have another name.
+		if agent, err := d.GetAgent(name); err == nil && (agent.State == "working" || agent.PID > 0 && agents.Alive(agent.PID)) {
 			continue
 		}
 		go func(name string) {
