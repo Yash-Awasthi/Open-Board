@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "improvised+rust"]
+    branches: [main, 'improvised\+rust']
   pull_request:
 
 permissions:
