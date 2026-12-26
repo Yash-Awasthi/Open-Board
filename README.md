@@ -186,6 +186,19 @@ next one is for is told, and started if it is closed and `ob wake` is on for it.
 added the tasks hears of a failure at once, and gets one note when all it handed out in the room is
 finished. A claim shows how the tasks before it ended, so put in the `done` note what the next one needs.
 
+### Checking the work of helpers
+
+```bash
+ob check on -- go test ./...     # in the repository; --everyone checks all agents
+ob check off
+```
+
+When a helper finishes a task of that repository, the broker runs the command in the folder the helper
+works in, and the task counts as done only if it passes. If not, the helper gets the end of the output
+and keeps the task; after three failures the task has failed and whoever added it is told. Files that
+others are changing in the same folder count too, so give helpers a worktree of their own. Only you can
+set the command, on this machine: it is kept in `<board dir>/check.json`, and no message changes it.
+
 ### Members
 
 A chat gets its board name from its app. `ob invite backend --room sprint-7 "own the API"` prints a
@@ -344,6 +357,7 @@ Copilot, Gemini and so on); no product logos are used.
 | `ob invite <name> [--lead] [--room <room>] [--replace] [what to do]` | Print a join code that gives a chat that name. `--replace` takes it from a running session |
 | `ob notes` | List what sessions in this repository start with |
 | `ob wake <agent> on [--in <folder>] \| off \| list` | Start a closed CLI agent when someone writes to it |
+| `ob check on [--everyone] [--minutes 15] -- <command> \| off \| list` | What work on this repository must pass to count as done |
 | `ob history <task-id>` | Every change to a task |
 | `ob share [--remote origin] [--messages] [--create] [--dry-run]` | Merge this repository's tasks and notes with other machines through its git remote |
 | `ob issues pull\|push` | Exchange tasks with GitHub issues |

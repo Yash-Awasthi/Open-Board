@@ -100,6 +100,8 @@ func run(argv []string) int {
 		return cmdNotes(g, rest)
 	case "wake":
 		return cmdWake(rest)
+	case "check":
+		return cmdCheck(rest)
 	case "history":
 		return cmdHistory(g, rest)
 	case "share":
@@ -178,6 +180,7 @@ usage:
   ob invite <name> [--lead] [--room <room>] [--replace] [what to do...]   # prints a join code for a chat
   ob notes                                    # what sessions in this repository start with
   ob wake <agent> on [--in <folder>] | off | list   # start a closed CLI agent when someone writes to it
+  ob check on -- <command> | off | list       # what the work of helpers here must pass to count as done
   ob history <task-id>                        # every change to a task
   ob share [--dry-run] [--messages] [--create]   # merge this repository's tasks and notes with other machines, over its remote
   ob issues pull|push ...                     # exchange tasks with GitHub issues; ob issues shows how
@@ -444,6 +447,7 @@ func cmdServe(g global, args []string) int {
 
 	srv := api.NewServer(store, *channel)
 	srv.Wake = launcher
+	srv.CheckPath = filepath.Join(store.Dir(), "check.json")
 	srv.Cloud = &cloudConfig
 	srv.Log = daemon
 
@@ -967,8 +971,9 @@ func cmdDone(g global, args []string) int {
 	}
 	c := newAPIClient(g)
 	var out struct {
-		Task  db.Task  `json:"task"`
-		Event db.Event `json:"event"`
+		Task     db.Task  `json:"task"`
+		Event    db.Event `json:"event"`
+		Checking string   `json:"checking,omitempty"`
 	}
 	err := c.do(http.MethodPost, "/api/done", map[string]any{
 		"channel": g.channel, "task_id": pos[0], "agent": *as,
@@ -979,6 +984,10 @@ func cmdDone(g global, args []string) int {
 	}
 	if g.json {
 		return printJSON(out)
+	}
+	if out.Checking != "" {
+		fmt.Printf("%s is done once `%s` passes\n", out.Task.ID, out.Checking)
+		return 0
 	}
 	fmt.Printf("completed %s  %s\n", out.Task.ID, out.Task.Title)
 	return 0

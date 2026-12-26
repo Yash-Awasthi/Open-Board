@@ -31,6 +31,11 @@ func TestHooksOfOtherApps(t *testing.T) {
 			shell:   map[string]any{"sessionId": "x", "toolName": "powershell", "toolArgs": `{"command":"Set-Content a.go x"}`},
 			refused: `"permissionDecision":"deny"`, news: `"additionalContext":`, stop: `"decision":"block"`,
 		},
+		"opencode": {
+			write:   map[string]any{"session_id": "x", "tool_name": "edit", "tool_input": map[string]any{"filePath": "a.go"}},
+			shell:   map[string]any{"session_id": "x", "tool_name": "bash", "tool_input": map[string]any{"command": "echo x > a.go"}},
+			refused: `"refuse":"`, news: `"news":`,
+		},
 		"kiro": {
 			write: map[string]any{"session_id": "x", "tool_name": "fs_write", "tool_input": map[string]any{"path": "a.go"}},
 			shell: map[string]any{"session_id": "x", "tool_name": "shell", "tool_input": map[string]any{"command": "echo x > a.go"}},

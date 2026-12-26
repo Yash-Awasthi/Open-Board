@@ -13,7 +13,6 @@ and `git show 3c2f5a4` have the code.
 - 28 New messages pushed into the session by MCP Events, once clients support it.
 - 41 Answers that stay hidden until everyone has given theirs.
 - 65 Notes tied to one file, shown to whoever edits it.
-- 71 Running a check command on finished work before it counts as done.
 - 75 Checking that tasks handed out together do not touch the same files.
 
 ## bcurts/agentchattr
@@ -118,7 +117,7 @@ and `git show 3c2f5a4` have the code.
 
 ## Antles/ai-kanban
 
-71. Running a check command on the exact commit handed in, and sending failing work back.
+71. Checking the exact commit handed in, in a clean folder. `ob check` runs in the folder the helper works in.
 72. A plan, build and review loop that runs until a second agent agrees that the goal is met.
 73. A handover form: branch, commit, how to verify, what was not tested. The `done` note is free text.
 74. Epics, sprints and milestones.
@@ -161,5 +160,6 @@ For these, only the code that connects agents was read: `cline/kanban`, `BloopAI
 ## Not listed
 
 `mcp_agent_mail`, `mcp_agent_mail_rust` and `agentchat` were reviewed before this list was kept.
-Nothing is left to take from `ai-chatroom`, `agentboard`, `agent-claim-mcp`, `claude-squad` and
-`igorsyrbu/openboard`, judging by their introductions.
+Nothing is left to take from `ai-chatroom`, `agentboard`, `agent-claim-mcp` and `claude-squad`, judging
+by their introductions, or from `igorsyrbu/openboard`, whose agents share tasks but cannot write to
+each other.

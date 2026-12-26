@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -22,8 +23,11 @@ func TestLocksGoToWhoeverWaitedFirst(t *testing.T) {
 	free := func(agent string) { do(t, ts, "DELETE", "/api/locks?all=1&agent="+agent, nil) }
 	lock("holder", 0)
 	order := make(chan string, 3)
+	var freed sync.WaitGroup
 	for _, name := range []string{"first", "second", "third"} {
+		freed.Add(1)
 		go func() {
+			defer freed.Done()
 			if code, msg := lock(name, 20); code != 201 {
 				order <- name + " failed: " + msg
 				return
@@ -39,6 +43,7 @@ func TestLocksGoToWhoeverWaitedFirst(t *testing.T) {
 			t.Errorf("got %s, want %s", got, want)
 		}
 	}
+	freed.Wait()
 	if code, msg := lock("late", 0); code != 201 {
 		t.Errorf("an empty line holds nobody up: %d %s", code, msg)
 	}

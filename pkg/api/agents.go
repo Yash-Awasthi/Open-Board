@@ -144,6 +144,9 @@ func (s *Server) finishTask(d *db.DB, channel, agent, taskID string, p *agents.P
 	if code != 0 {
 		return
 	}
+	if command, err := s.checkFirst(d, channel, taskID, agent, "", ""); err == nil && command != "" {
+		return
+	}
 	t, err := d.CompleteTask(taskID, agent, false)
 	if err != nil {
 		// A human requeue or another owner must win over the exiting process.

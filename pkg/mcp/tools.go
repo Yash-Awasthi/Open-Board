@@ -676,6 +676,7 @@ type taskReply struct {
 	Unknown   []string  `json:"unknown"`
 	Similar   []taskRow `json:"similar"`
 	Tasks     []taskRow `json:"tasks"`
+	Checking  string    `json:"checking"`
 }
 
 func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -700,6 +701,9 @@ func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error)
 		text := out.Task.line(s.project())
 		for _, t := range out.Similar {
 			text += "\nlooks like " + t.line(s.project()) + "; cancel this one if it is the same"
+		}
+		if out.Checking != "" {
+			text += "\ndone once `" + out.Checking + "` passes; you hear if it does not"
 		}
 		if len(out.Unblocked) > 0 {
 			text += "\nunblocked: " + strings.Join(out.Unblocked, ", ")

@@ -38,10 +38,13 @@ type Logger interface {
 
 // Server is the board's HTTP surface.
 type Server struct {
-	Store      *Store
-	Channel    string // default channel for requests that name none
-	Wake       *wake.Launcher
-	late       lateWakes
+	Store   *Store
+	Channel string // default channel for requests that name none
+	Wake    *wake.Launcher
+	late    lateWakes
+	// CheckPath is the file that says what finished work must pass.
+	CheckPath  string
+	checks     checks
 	Cloud      *cloud.Config
 	Supervisor *agents.Supervisor
 	Connectors *connectors.Manager
@@ -755,7 +758,11 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		}
 	case "done":
 		if taskID != "" {
-			if _, err := d.CompleteTask(taskID, actor, false); err != nil {
+			if command, err := s.checkFirst(d, channel, taskID, actor, strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(parsed.Argument), taskID)), req.Thread); err != nil {
+				warnings = append(warnings, friendlyTaskWarning(verb, taskID, err))
+			} else if command != "" {
+				warnings = append(warnings, taskID+" is done once `"+command+"` passes; you hear if it does not")
+			} else if _, err := d.CompleteTask(taskID, actor, false); err != nil {
 				warnings = append(warnings, friendlyTaskWarning(verb, taskID, err))
 			} else {
 				finished = true
@@ -1407,38 +1414,28 @@ func (s *Server) handleDone(w http.ResponseWriter, r *http.Request) {
 		writeBoardErr(w, err)
 		return
 	}
-	t, err := d.CompleteTask(req.TaskID, req.Agent, req.Force)
+	if !req.Force {
+		command, err := s.checkFirst(d, channel, req.TaskID, req.Agent, req.Summary, req.Thread)
+		if err != nil {
+			writeBoardErr(w, err)
+			return
+		}
+		if command != "" {
+			t, err := d.GetTask(req.TaskID)
+			if err != nil {
+				writeBoardErr(w, err)
+				return
+			}
+			writeJSON(w, http.StatusAccepted, map[string]any{"task": t, "checking": command})
+			return
+		}
+	}
+	out, err := s.finish(d, channel, req.TaskID, req.Agent, req.Summary, req.Thread, req.Force)
 	if err != nil {
 		writeBoardErr(w, err)
 		return
 	}
-	released, _ := d.ReleaseLocksForTask(req.TaskID)
-
-	summary := strings.TrimSpace(req.Summary)
-	if summary == "" {
-		summary = t.Title
-	}
-	content := fmt.Sprintf("done: %s %s", req.TaskID, summary)
-	thread := req.Thread
-	if thread == "" {
-		thread = t.Thread
-	}
-	event, err := d.AppendEvent(channel, thread, req.Agent, "done", content, grammar.ExtractMentions(content), "")
-	if err != nil {
-		writeBoardErr(w, err)
-		return
-	}
-	_ = d.SetAgentState(req.Agent, "idle")
-
-	s.Broadcast(envelope{Channel: channel, Type: "message.posted", Event: event})
-	s.notifyPost()
-	s.Broadcast(envelope{Channel: channel, Type: "task.updated", Task: t})
-	if released > 0 {
-		s.Broadcast(envelope{Channel: channel, Type: "system", Message: fmt.Sprintf("released %d lock(s) held by %s", released, req.TaskID)})
-	}
-	s.maybeSnapshot(channel, thread)
-	writeJSON(w, http.StatusOK, map[string]any{"task": t, "event": event, "released_locks": released,
-		"unblocked": s.startNext(d, channel, req.TaskID, req.Agent)})
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleLocks(w http.ResponseWriter, r *http.Request) {

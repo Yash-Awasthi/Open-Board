@@ -57,7 +57,8 @@ func TestReopenedTaskGoesBackToWhoDidIt(t *testing.T) {
 	for _, how := range []string{"done", "fail"} {
 		say(beta, "board_task", map[string]any{"op": "claim"})
 		say(beta, "board_task", map[string]any{"op": how, "id": "chat.T1"})
-		if got := say(alpha, "board_task", reopen); got != "chat.T1 queued: parse (for @beta)" {
+		if got := say(alpha, "board_task", reopen); !strings.HasPrefix(got, "chat.T1 queued: parse (for @beta)\n") ||
+			!strings.Contains(got, map[string]string{"done": "all you handed out in chat is finished", "fail": "failed: chat.T1"}[how]) {
 			t.Fatalf("reopen after %s: %q", how, got)
 		}
 		if got := say(beta, "chat_read", map[string]any{}); !strings.Contains(got, "chat.T1 reopened for @beta: empty input panics") {
