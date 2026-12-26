@@ -103,7 +103,7 @@ func TestToolsCall(t *testing.T) {
 	broker := fakeBroker(t)
 	responses := serve(t, broker.URL,
 		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_post","arguments":{"thread":"s","message":"done: T1 shipped","actor":"claude"}}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"board_agents","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"chat_who","arguments":{}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nope","arguments":{}}}`,
 	)
 	if len(responses) != 3 {
@@ -111,7 +111,7 @@ func TestToolsCall(t *testing.T) {
 	}
 	result := responses[0]["result"].(map[string]any)
 	content := result["content"].([]any)[0].(map[string]any)
-	if !strings.Contains(content["text"].(string), "\"id\": 7") {
+	if !strings.Contains(content["text"].(string), "sent #7") {
 		t.Fatalf("post result was not returned: %v", content)
 	}
 	if result["isError"] == true {

@@ -345,7 +345,7 @@ func misuse(format string, args ...any) int {
 func cmdServe(g global, args []string) int {
 	fs := newFlags("serve")
 	port := fs.Int("port", 4100, "HTTP port")
-	dir := fs.String("dir", ".board", "board directory")
+	dir := fs.String("dir", defaultDir(), "board directory")
 	channel := fs.String("channel", g.channel, "default channel")
 	wakePath := fs.String("wake", "", "wake config (default <dir>/wake.json)")
 	connectorsPath := fs.String("connectors", "", "connectors file (default <dir>/connectors.json)")
@@ -1155,7 +1155,7 @@ func cmdSlice(g global, args []string) int {
 
 func cmdSync(g global, args []string) int {
 	fs := newFlags("sync")
-	dir := fs.String("dir", ".board", "board directory")
+	dir := fs.String("dir", defaultDir(), "board directory")
 	dryRun := fs.Bool("dry-run", false, "write the snapshot locally without uploading")
 	pos, ok := parse(fs, args)
 	if !ok {
@@ -1248,6 +1248,7 @@ func cmdMCP(g global, args []string) int {
 		client.Agent = mcp.SanitizeName(*as)
 	}
 	client.PID = os.Getpid()
+	autostart(g)
 	opts := mcp.Options{ReadOnly: *readOnly}
 	if *approve {
 		opts.Approval = mcp.NewApproval(5 * time.Minute)
@@ -1465,7 +1466,7 @@ func cmdDiscover(g global, args []string) int {
 
 func cmdLaunch(g global, args []string) int {
 	// Only --dir is ours; every other flag belongs to the agent being launched.
-	dir := ".board"
+	dir := defaultDir()
 	var rest []string
 	for i := 0; i < len(args); i++ {
 		switch {

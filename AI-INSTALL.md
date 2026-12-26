@@ -175,7 +175,7 @@ ngrok:
    assemble it; do not print the token.
 
 Cloudflare quick tunnel: `winget install Cloudflare.cloudflared` (or `brew install cloudflared`),
-then `ob up --tunnel quick`. The URL, with the token, is written to `.board/connector-url.txt`
+then `ob up --tunnel quick`. The URL, with the token, is written to `~/.open-board/connector-url.txt`
 unless `OB_MCP_TOKEN` is set.
 
 Then tell the user, in ChatGPT on chatgpt.com: avatar → Settings → Apps & Connectors →
@@ -203,7 +203,7 @@ Finish with a short report to the user:
 | `go: command not found` after installing Go | Open a new terminal |
 | `ob install` shows nothing detected | The apps store config elsewhere; run `ob install --list` and see `docs/INSTALL.md` |
 | An app does not show `open-board` | Fully quit and reopen it; for Claude Code run `claude mcp list` |
-| `broker is not reachable` inside an app | Run `ob up` |
+| `broker is not reachable` inside an app | Run `ob up`; the log is `~/.open-board/serve.log` |
 | Port 4100 in use | `ob up --port 4200`, then `ob install --server http://127.0.0.1:4200` |
 | ChatGPT: "The MCP server denied access" | The URL is missing the token part; use `/mcp/<token>/chatgpt` |
 | `cloudflared` or `ngrok` not recognized | Open a new terminal, or use the full install path |
@@ -216,7 +216,7 @@ Continue?" Then:
 
 1. `ob down`
 2. `ob install --remove --client <the ids you connected>` (each app keeps its `.bak`)
-3. Delete the binary, and the `.board` folder only if the user does not want the message
+3. Delete the binary, and the `~/.open-board` folder only if the user does not want the message
    history.
 4. Remove the user environment variables `OB_MCP_TOKEN`, `OB_TUNNEL`, `OB_TUNNEL_HOST`,
    `NGROK_AUTHTOKEN` if they were set for this.

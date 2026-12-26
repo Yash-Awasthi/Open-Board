@@ -23,7 +23,7 @@ const (
 )
 
 func toolDefinitions(opts Options) []map[string]any {
-	tool := func(name, title, description string, readOnly bool, props map[string]any, required ...string) map[string]any {
+	tool := func(name, description string, readOnly bool, props map[string]any, required ...string) map[string]any {
 		if required == nil {
 			required = []string{}
 		}
@@ -31,12 +31,11 @@ func toolDefinitions(opts Options) []map[string]any {
 		if write && opts.Approval != nil {
 			props["confirm"] = map[string]any{
 				"type":        "string",
-				"description": "The approval token the first call returned. Omit it to be shown what the write would do.",
+				"description": "Token from the first call; omit to preview",
 			}
 		}
 		return map[string]any{
 			"name":        name,
-			"title":       title,
 			"description": description,
 			"inputSchema": map[string]any{
 				"type":       "object",
@@ -49,100 +48,87 @@ func toolDefinitions(opts Options) []map[string]any {
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 	num := func(desc string) map[string]any { return map[string]any{"type": "number", "description": desc} }
 	boolean := func(desc string) map[string]any { return map[string]any{"type": "boolean", "description": desc} }
-	room := str("Room (thread) name; default \"chat\"")
+	room := str("default \"chat\"")
 
 	return []map[string]any{
-		tool("chat_who", "Who is here", "List the agents and people on the board, their state and when they were last seen, and your own name.",
+		tool("chat_who", "List who is on the board, and your own name.",
 			true, map[string]any{}),
-		tool("chat_send", "Send a chat message", "Send a message to another agent or person (to: a name, several names separated by commas, or all). Long messages are split into several posts.",
+		tool("chat_send", "Message agents or people.",
 			false, map[string]any{
-				"to":      str("Recipient name(s), comma separated, or all"),
-				"message": str("What to say"),
+				"to":      str("Name(s), comma separated, or all"),
+				"message": str("Text"),
 				"room":    room,
 			}, "to", "message"),
-		tool("chat_wait", "Wait for messages", "Block until someone mentions you in the room, then return the new messages and mark them read. Returns empty after the timeout.",
+		tool("chat_wait", "Block until someone mentions you. Use only when asked to listen.",
 			false, map[string]any{
 				"room":    room,
-				"timeout": num(fmt.Sprintf("Seconds to wait (default %d, max %d)", defaultWait, maxWait)),
+				"timeout": num(fmt.Sprintf("Seconds, max %d", maxWait)),
 			}),
-		tool("chat_ask", "Ask and wait for the reply", "Send a message to one agent and wait for its reply in one call. Other messages to you that arrive meanwhile are returned too.",
+		tool("chat_ask", "Message one agent and wait for the reply.",
 			false, map[string]any{
-				"to":      str("Recipient name"),
-				"message": str("What to ask"),
+				"to":      str("Name"),
+				"message": str("Question"),
 				"room":    room,
-				"timeout": num(fmt.Sprintf("Seconds to wait for the reply (default %d, max %d)", defaultWait, maxWait)),
+				"timeout": num(fmt.Sprintf("Seconds, max %d", maxWait)),
 			}, "to", "message"),
-		tool("chat_history", "Read the room", "Read the latest messages in a room, newest last, without changing what is unread.",
+		tool("chat_history", "Read a room without marking it read.",
 			true, map[string]any{
 				"room":  room,
-				"limit": num("How many messages (default 30, max 200)"),
+				"after": num("Only messages newer than this id"),
+				"limit": num("Default 30, max 200"),
 			}),
-		tool("board_post", "Post to a thread", "Post a message to a board thread. Prefix it with a status verb (claim:, working:, done:, stuck:, help:, failed:, lock:, unlock:, review-ok:, review-fail:, ask:, reply:) or send plain prose. 200-word cap.",
+		tool("board_post", "Post to a thread, optionally starting with a status verb (working:, done:, stuck:, help:, review-ok:, review-fail:). 200-word cap.",
 			false, map[string]any{
-				"thread":  str("Thread (sprint) name"),
-				"message": str("Message text"),
-				"actor":   str("Who you are; defaults to your board name"),
+				"thread":  str("Thread"),
+				"message": str("Text"),
 			}, "thread", "message"),
-		tool("board_tail", "Read a thread", "Read a thread's messages after a message id.",
-			true, map[string]any{
-				"thread": str("Thread name"),
-				"after":  num("Return messages newer than this id (0 for the start)"),
-				"limit":  num("Maximum messages (default 100)"),
-			}, "thread"),
-		tool("board_inbox", "Read mentions", "Read messages that mention you (or @all) after your cursor, optionally without advancing it.",
+		tool("board_inbox", "Read your unread mentions in a thread without waiting.",
 			false, map[string]any{
-				"agent":  str("Your agent name; defaults to your board name"),
-				"thread": str("Thread name"),
-				"peek":   boolean("Read without advancing your cursor"),
+				"thread": str("Thread"),
+				"peek":   boolean("Keep them unread"),
 			}, "thread"),
-		tool("board_threads", "List threads", "List the board's threads with their message counts.",
+		tool("board_threads", "List threads.",
 			true, map[string]any{}),
-		tool("board_agents", "List agents", "List the agents registered on the board and their states.",
-			true, map[string]any{}),
-		tool("board_tasks", "List tasks", "List tasks and their states, optionally filtered by thread or state.",
+		tool("board_tasks", "List tasks.",
 			true, map[string]any{
-				"thread": str("Thread name"),
+				"thread": str("Thread"),
 				"state":  str("queued, claimed, working, done or failed"),
 			}),
-		tool("board_claim", "Claim a task", "Claim a task under a lease so no other agent can hold it.",
+		tool("board_claim", "Claim a task under a lease.",
 			false, map[string]any{
 				"task_id": str("Task id"),
-				"agent":   str("Your agent name; defaults to your board name"),
-				"lease":   num("Lease in seconds (default 300, 30-3600)"),
+				"lease":   num("Seconds, 30-3600, default 300"),
 			}, "task_id"),
-		tool("board_done", "Complete a task", "Complete a task you hold and post its done event.",
+		tool("board_done", "Complete a task you hold.",
 			false, map[string]any{
 				"task_id": str("Task id"),
-				"agent":   str("Your agent name; defaults to your board name"),
-				"summary": str("What you changed"),
+				"summary": str("What changed"),
 			}, "task_id"),
-		tool("board_lock", "Lock a file", "Take an exclusive file lock before editing a path.",
+		tool("board_lock", "Lock a file before editing it.",
 			false, map[string]any{
-				"path":  str("Absolute or relative file path"),
-				"task":  str("Task the edit belongs to"),
-				"agent": str("Your agent name; defaults to your board name"),
+				"path": str("File path"),
+				"task": str("Task id"),
 			}, "path"),
-		tool("board_unlock", "Unlock a file", "Release a file lock you hold.",
+		tool("board_unlock", "Release your file lock.",
 			false, map[string]any{
 				"path":  str("File path"),
-				"agent": str("Your agent name; defaults to your board name"),
-				"force": boolean("Release any lock, as the human supervisor"),
+				"force": boolean("Release anyone's lock; only if a human asks"),
 			}, "path"),
-		tool("board_slice", "Read a file slice", "Extract a slice of a file locally: line numbers (12-40) or a symbol name. Answers %*% requests without reading the whole file.",
+		tool("board_slice", "Read part of a file by symbol or line range.",
 			true, map[string]any{
 				"path":   str("File path"),
-				"target": str("Symbol name or line range such as 10-60"),
+				"target": str("Symbol, or lines such as 10-60"),
 			}, "path"),
-		tool("board_connectors", "List connectors", "List the optional local MCP servers (connectors) configured for this board, with their tools. Use this before board_connector_call.",
+		tool("board_connectors", "List connectors (local MCP servers) and their tools.",
 			true, map[string]any{
-				"connector": str("Optional: one connector name to list its tools"),
+				"connector": str("Name, to list its tools"),
 			}),
-		tool("board_connector_call", "Call a connector", "Call a tool on a configured local MCP server (for example rubrik). Ask board_connectors first for valid names.",
+		tool("board_connector_call", "Call a connector tool.",
 			false, map[string]any{
-				"connector": str("Connector name"),
-				"tool":      str("Tool name on that connector"),
-				"arguments": map[string]any{"type": "object", "description": "Tool arguments as a JSON object"},
-				"thread":    str("Optional thread to note the call on"),
+				"connector": str("Connector"),
+				"tool":      str("Tool"),
+				"arguments": map[string]any{"type": "object"},
+				"thread":    str("Thread to note the call on"),
 			}, "connector", "tool"),
 	}
 }
@@ -188,6 +174,23 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 		err := c.call(ctx, method, path, body, &out)
 		return pretty(out), err
 	}
+	// render turns a broker reply into the short text the model reads.
+	render := func(format func(json.RawMessage) (string, error), method, path string, body map[string]any) (string, error) {
+		if body != nil {
+			body["channel"] = c.Channel
+		} else if len(q) > 0 {
+			path += "?" + q.Encode()
+		}
+		var out json.RawMessage
+		var payload any
+		if body != nil {
+			payload = body
+		}
+		if err := c.call(ctx, method, path, payload, &out); err != nil {
+			return "", err
+		}
+		return format(out)
+	}
 
 	switch name {
 	case "chat_who":
@@ -211,12 +214,12 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 			return "", err
 		}
 		room := or(a.Room, DefaultRoom)
-		events, err := s.wait(ctx, room, waitSeconds(a.Timeout))
+		events, err := s.wait(ctx, room, s.waitSeconds(a.Timeout))
 		if err != nil {
 			return "", err
 		}
 		if len(events) == 0 {
-			return fmt.Sprintf("no new messages for @%s in %s; call chat_wait again to keep listening", me, room), nil
+			return fmt.Sprintf("no new messages for @%s in %s", me, room), nil
 		}
 		return formatEvents(events), nil
 	case "chat_ask":
@@ -235,7 +238,7 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 		if _, err := s.chatSend(ctx, room, to, a.Message); err != nil {
 			return "", err
 		}
-		deadline := time.Now().Add(time.Duration(waitSeconds(a.Timeout)) * time.Second)
+		deadline := time.Now().Add(time.Duration(s.waitSeconds(a.Timeout)) * time.Second)
 		var got []event
 		for {
 			left := int(time.Until(deadline).Seconds())
@@ -255,12 +258,13 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 			}
 		}
 		if len(got) == 0 {
-			return fmt.Sprintf("sent; no reply from @%s yet. Call chat_wait to keep listening.", to), nil
+			return fmt.Sprintf("sent; no reply from @%s yet", to), nil
 		}
-		return formatEvents(got) + fmt.Sprintf("\n(no reply from @%s yet; call chat_wait to keep listening)", to), nil
+		return formatEvents(got) + fmt.Sprintf("\n(no reply from @%s yet)", to), nil
 	case "chat_history":
 		var a struct {
 			Room  string
+			After int64
 			Limit int
 		}
 		if err := decode(raw, &a); err != nil {
@@ -271,10 +275,15 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 		}
 		q.Set("thread", or(a.Room, DefaultRoom))
 		q.Set("limit", fmt.Sprint(a.Limit))
+		path := "/api/events/recent?"
+		if a.After > 0 {
+			path = "/api/events?"
+			q.Set("after", fmt.Sprint(a.After))
+		}
 		var out struct {
 			Events []event `json:"events"`
 		}
-		if err := c.call(ctx, http.MethodGet, "/api/events/recent?"+q.Encode(), nil, &out); err != nil {
+		if err := c.call(ctx, http.MethodGet, path+q.Encode(), nil, &out); err != nil {
 			return "", err
 		}
 		events := out.Events
@@ -289,25 +298,9 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 		if err := decode(raw, &a); err != nil {
 			return "", err
 		}
-		return send(http.MethodPost, "/api/post", map[string]any{
+		return render(formatPost, http.MethodPost, "/api/post", map[string]any{
 			"thread": a.Thread, "actor": or(a.Actor, me), "content": a.Message,
 		})
-	case "board_tail":
-		var a struct {
-			Thread string
-			After  int64
-			Limit  int
-		}
-		if err := decode(raw, &a); err != nil {
-			return "", err
-		}
-		if a.Limit <= 0 {
-			a.Limit = 100
-		}
-		q.Set("thread", a.Thread)
-		q.Set("after", fmt.Sprint(a.After))
-		q.Set("limit", fmt.Sprint(a.Limit))
-		return get("/api/events")
 	case "board_inbox":
 		var a struct {
 			Agent, Thread string
@@ -319,11 +312,9 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 		q.Set("agent", or(a.Agent, me))
 		q.Set("thread", a.Thread)
 		q.Set("peek", fmt.Sprint(a.Peek))
-		return get("/api/inbox")
+		return render(formatInbox, http.MethodGet, "/api/inbox", nil)
 	case "board_threads":
-		return get("/api/threads")
-	case "board_agents":
-		return get("/api/agents")
+		return render(formatThreads, http.MethodGet, "/api/threads", nil)
 	case "board_tasks":
 		var a struct{ Thread, State string }
 		if err := decode(raw, &a); err != nil {
@@ -335,7 +326,7 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 		if a.State != "" {
 			q.Set("state", a.State)
 		}
-		return get("/api/tasks")
+		return render(formatTasks, http.MethodGet, "/api/tasks", nil)
 	case "board_claim":
 		var a struct {
 			TaskID string `json:"task_id"`
@@ -345,7 +336,7 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 		if err := decode(raw, &a); err != nil {
 			return "", err
 		}
-		return send(http.MethodPost, "/api/claim", map[string]any{
+		return render(formatTask, http.MethodPost, "/api/claim", map[string]any{
 			"task_id": a.TaskID, "agent": or(a.Agent, me), "lease": a.Lease,
 		})
 	case "board_done":
@@ -357,7 +348,7 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 		if err := decode(raw, &a); err != nil {
 			return "", err
 		}
-		return send(http.MethodPost, "/api/done", map[string]any{
+		return render(formatTask, http.MethodPost, "/api/done", map[string]any{
 			"task_id": a.TaskID, "agent": or(a.Agent, me), "summary": a.Summary,
 		})
 	case "board_lock":
@@ -365,9 +356,12 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 		if err := decode(raw, &a); err != nil {
 			return "", err
 		}
-		return send(http.MethodPost, "/api/locks", map[string]any{
+		if _, err := send(http.MethodPost, "/api/locks", map[string]any{
 			"path": a.Path, "task": a.Task, "agent": or(a.Agent, me),
-		})
+		}); err != nil {
+			return "", err
+		}
+		return "locked " + a.Path, nil
 	case "board_unlock":
 		var a struct {
 			Path, Agent string
@@ -379,9 +373,10 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 		q.Set("path", a.Path)
 		q.Set("agent", or(a.Agent, me))
 		q.Set("force", fmt.Sprint(a.Force))
-		var out json.RawMessage
-		err := c.call(ctx, http.MethodDelete, "/api/locks?"+q.Encode(), nil, &out)
-		return pretty(out), err
+		if err := c.call(ctx, http.MethodDelete, "/api/locks?"+q.Encode(), nil, nil); err != nil {
+			return "", err
+		}
+		return "unlocked " + a.Path, nil
 	case "board_slice":
 		var a struct{ Path, Target string }
 		if err := decode(raw, &a); err != nil {
@@ -535,10 +530,15 @@ func (s *session) wait(ctx context.Context, room string, seconds int) ([]event, 
 	return out.Events, nil
 }
 
-func waitSeconds(v float64) int {
+func (s *session) waitSeconds(v float64) int {
 	n := int(v)
 	if n <= 0 {
-		return defaultWait
+		s.mu.Lock()
+		n = s.defaultWait
+		s.mu.Unlock()
+	}
+	if n <= 0 {
+		n = defaultWait
 	}
 	return min(n, maxWait)
 }
@@ -579,7 +579,7 @@ func pretty(raw json.RawMessage) string {
 	if err := json.Unmarshal(raw, &v); err != nil {
 		return string(raw)
 	}
-	data, err := json.MarshalIndent(v, "", "  ")
+	data, err := json.Marshal(v)
 	if err != nil {
 		return string(raw)
 	}

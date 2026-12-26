@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -143,9 +145,11 @@ type session struct {
 	c    *Client
 	opts Options
 
-	mu       sync.Mutex
-	agent    string
-	inflight map[string]context.CancelFunc
+	mu    sync.Mutex
+	agent string
+	// defaultWait is how long chat_wait blocks when the call names no timeout.
+	defaultWait int
+	inflight    map[string]context.CancelFunc
 }
 
 func newSession(c *Client, opts Options) *session {
@@ -258,6 +262,27 @@ func (s *session) notify(req rpcRequest) {
 	}
 }
 
+// tools leaves the connector tools out when no connector is configured, so
+// nobody pays for two tools that can only answer "none".
+func (s *session) tools(ctx context.Context) []map[string]any {
+	all := toolDefinitions(s.opts)
+	if s.c == nil {
+		return all
+	}
+	var out struct {
+		Connectors []json.RawMessage `json:"connectors"`
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := s.c.call(ctx, http.MethodGet, "/api/connectors", nil, &out); err != nil || len(out.Connectors) > 0 {
+		return all
+	}
+	return slices.DeleteFunc(all, func(t map[string]any) bool {
+		name, _ := t["name"].(string)
+		return strings.HasPrefix(name, "board_connector")
+	})
+}
+
 func (s *session) handle(ctx context.Context, req rpcRequest) rpcResponse {
 	var result any
 	var rerr *rpcError
@@ -268,7 +293,7 @@ func (s *session) handle(ctx context.Context, req rpcRequest) rpcResponse {
 	case "ping":
 		result = map[string]any{}
 	case "tools/list":
-		result = map[string]any{"tools": toolDefinitions(s.opts)}
+		result = map[string]any{"tools": s.tools(ctx)}
 	case "resources/list":
 		result = map[string]any{"resources": []any{}}
 	case "prompts/list":
@@ -331,6 +356,7 @@ func (s *session) initialize(ctx context.Context, raw json.RawMessage) map[strin
 		s.agent = SanitizeName(p.ClientInfo.Name)
 	}
 	agent := s.agent
+	s.defaultWait = clientWait(p.ClientInfo.Name, s.c)
 	s.mu.Unlock()
 	if agent != "" && s.c != nil {
 		// Best effort: the board may not be running yet; tools report that clearly.
@@ -349,12 +375,25 @@ func (s *session) initialize(ctx context.Context, raw json.RawMessage) map[strin
 	}
 }
 
+// clientWait picks the default long-poll. Every timed-out wait costs the model
+// another turn, so clients known to allow long tool calls over stdio get the
+// maximum. OB_WAIT overrides.
+func clientWait(client string, c *Client) int {
+	if n, err := strconv.Atoi(os.Getenv("OB_WAIT")); err == nil && n > 0 {
+		return min(n, maxWait)
+	}
+	// Only stdio connections carry a PID; HTTP requests have their own timeouts.
+	if c != nil && c.PID > 0 && SanitizeName(client) == "claude-code" {
+		return maxWait
+	}
+	return defaultWait
+}
+
 func instructions(me string) string {
 	return "You are @" + me + " on a shared board where AI agents and people talk and coordinate.\n" +
 		"Chat: chat_who lists who is here; chat_send posts to someone (@name or @all); chat_wait blocks until " +
-		"someone messages you; chat_ask sends and waits for the reply in one call. The default room is the thread \"chat\".\n" +
-		"Work: board_tasks, board_claim, board_lock before editing, board_done when finished. Keep messages under 200 words; " +
-		"long text is split automatically by chat_send."
+		"someone messages you; chat_ask sends and waits for the reply in one call. Do not poll: wait only when asked to listen.\n" +
+		"Work: board_tasks, board_claim, board_lock before editing, board_done when finished. Keep messages short."
 }
 
 var nameRe = regexp.MustCompile(`[^a-z0-9._-]+`)

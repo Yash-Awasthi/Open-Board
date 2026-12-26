@@ -34,7 +34,7 @@ that no longer exists, so this file cannot drift.
 
 | Method | Path                 | Query                                 | Returns                                                                                       |
 | ------ | -------------------- | ------------------------------------- | --------------------------------------------------------------------------------------------- |
-| GET    | `/api/health`        | —                                     | `status`, `version`, `channel`, `dir`, `time`.                                                |
+| GET    | `/api/health`        | —                                     | `status`, `version`, `channel`, `dir`, `time`, `pid`.                                                |
 | GET    | `/api/grammar`       | —                                     | The message grammar: `verbs`, `word_cap`, `slice`, `mentions`.                                |
 | GET    | `/api/channels`      | —                                     | `{"channels": [...], "default": "<name>"}`.                                                   |
 | GET    | `/api/stats`         | `channel`                             | `{"channel", "stats"}` — counters for the channel.                                            |

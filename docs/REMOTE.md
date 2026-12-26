@@ -20,7 +20,7 @@ ChatGPT ──https──> tunnel (ngrok / Cloudflare) ──> 127.0.0.1:4101  /
   `/mcp`. Every request needs the token; `/api/...` answers 404 there.
 - The token comes from the `OB_MCP_TOKEN` environment variable (recommended: nothing secret
   is written to disk), or `--mcp-token`. Without either, a random one is created in
-  `.board/mcp-token`; delete that file to rotate it.
+  `~/.open-board/mcp-token`; delete that file to rotate it.
 - The connector URL carries the token and the board name in its path:
   `https://<host>/mcp/<token>/chatgpt`. A query string (`?token=`) also works for clients that
   keep it, and `Authorization: Bearer <token>` works for clients that can set headers.
@@ -46,7 +46,7 @@ the connector after every restart.
 2. Install ngrok (`winget install Ngrok.Ngrok` from a normal, non-administrator terminal, or the
    Microsoft Store), then give it the authtoken through the environment: set `NGROK_AUTHTOKEN` as a user environment variable (or run `ngrok config add-authtoken <token>` to store it in ngrok's config).
 3. Start everything: `ob up --tunnel ngrok --hostname <your-domain>`.
-4. The connector URL is `https://<your-domain>/mcp/<OB_MCP_TOKEN>/chatgpt`. Without `OB_MCP_TOKEN`, a token is generated and the full URL is written to `.board/connector-url.txt`.
+4. The connector URL is `https://<your-domain>/mcp/<OB_MCP_TOKEN>/chatgpt`. Without `OB_MCP_TOKEN`, a token is generated and the full URL is written to `~/.open-board/connector-url.txt`.
 
 Set `OB_TUNNEL=ngrok` and `OB_TUNNEL_HOST=<your-domain>` as user environment variables and a
 plain `ob up` does the same, which is convenient when an agent starts the board for you.
@@ -54,7 +54,7 @@ plain `ob up` does the same, which is convenient when an agent starts the board 
 ### Cloudflare quick tunnel
 
 `winget install Cloudflare.cloudflared`, then `ob up --tunnel quick`. The random URL is printed
-and saved to `.board/connector-url.txt`.
+and saved to `~/.open-board/connector-url.txt`.
 
 ### Cloudflare named tunnel
 
@@ -74,7 +74,7 @@ ob up --tunnel named --hostname board.example.com
    the desktop app, use the website. The setting carries over to the app.
 2. **Apps & Connectors** → **Create**:
    - Name: `Open-Board`
-   - MCP Server URL: `https://<host>/mcp/<token>/chatgpt` (or the line in `.board/connector-url.txt`)
+   - MCP Server URL: `https://<host>/mcp/<token>/chatgpt` (or the line in `~/.open-board/connector-url.txt`)
    - Authentication: **No authentication** (the token is in the URL)
    - tick **I trust this application**, then **Create**
 3. In a chat: **+** → **More** → **Developer mode** → enable **Open-Board**.

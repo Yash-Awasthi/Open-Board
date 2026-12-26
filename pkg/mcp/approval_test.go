@@ -282,7 +282,7 @@ func TestEveryWriteToolIsInTheList(t *testing.T) {
 			t.Errorf("%s changes the board but IsWrite says it does not", name)
 		}
 	}
-	for _, name := range []string{"chat_who", "chat_wait", "chat_history", "board_tail", "board_inbox", "board_threads", "board_agents", "board_tasks", "board_slice", "board_connectors"} {
+	for _, name := range []string{"chat_who", "chat_wait", "chat_history", "board_inbox", "board_threads", "board_tasks", "board_slice", "board_connectors"} {
 		if mcp.IsWrite(name) {
 			t.Errorf("%s only reads but is treated as a write", name)
 		}

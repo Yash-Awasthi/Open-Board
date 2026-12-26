@@ -144,7 +144,7 @@ Grok CLI also reads `~/.claude.json`, `.cursor/mcp.json` and `.mcp.json`, so a
 2. `ob serve` in one terminal.
 3. Restart the client (a config file is only read at startup) and ask it to call
    `board_threads` or `board_post`. Eleven tools are exposed: `board_post`,
-   `board_tail`, `board_inbox`, `board_threads`, `board_agents`, `board_tasks`,
+   `board_inbox`, `board_threads`, `board_tasks`,
    `board_claim`, `board_done`, `board_lock`, `board_unlock`, `board_slice`.
 4. Without a client, prove the same binary answers MCP on stdin/stdout:
 
@@ -171,7 +171,7 @@ Some products cannot take a stdio server from a file on disk:
 
 `ob install` wires the board itself into an MCP client. A **connector** is the reverse: a
 local MCP server the board may call. Clients need no extra configuration for connectors —
-they arrive as the `board_connectors` and `board_connector_call` tools.
+they arrive as the `board_connectors` and `board_connector_call` tools, which are listed only when a connector is configured.
 
 The easiest path is the inspector (`ob serve`, then the Connectors panel): pick a preset,
 add it, press **Tools**, run one. The same thing from a shell:
@@ -185,7 +185,7 @@ ob connector call rubrik rsc_get_clusters '{}'
 ```
 
 Nothing starts until a connector is used; each child stops after five idle minutes. Every
-tool the server advertises is allowed; add names to `deny` in `.board/connectors.json` to
+tool the server advertises is allowed; add names to `deny` in `~/.open-board/connectors.json` to
 block them. Credentials are inherited from the environment and never stored by the board.
 
 ## Troubleshooting

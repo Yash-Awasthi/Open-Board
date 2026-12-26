@@ -144,8 +144,8 @@ func TestMCPStdioConformance(t *testing.T) {
 
 	// Warm the HTTP path and the file cache so the measured calls exclude
 	// first-connection and first-read setup.
-	if text, isErr, _ := callTool("board_agents", map[string]any{}); isErr {
-		t.Fatalf("warm-up board_agents failed: %s", text)
+	if text, isErr, _ := callTool("chat_who", map[string]any{}); isErr {
+		t.Fatalf("warm-up chat_who failed: %s", text)
 	}
 	if text, isErr, _ := callTool("board_slice", map[string]any{"path": sample, "target": "func Open"}); isErr {
 		t.Fatalf("warm-up board_slice failed: %s", text)
@@ -154,7 +154,7 @@ func TestMCPStdioConformance(t *testing.T) {
 	posted, isErr, postLatency := callTool("board_post", map[string]any{
 		"thread": "sprint-5", "message": "@claude bridge hello", "actor": "claude-desktop",
 	})
-	if isErr || !strings.Contains(posted, "bridge hello") {
+	if isErr || !strings.HasPrefix(posted, "sent #") {
 		t.Fatalf("board_post failed: %s", posted)
 	}
 

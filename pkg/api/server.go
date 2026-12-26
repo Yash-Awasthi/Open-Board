@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -323,6 +324,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":  "ok",
 		"version": Version,
+		"pid":     os.Getpid(),
 		"channel": s.Channel,
 		"dir":     s.Store.Dir(),
 		"time":    s.now().UTC(),

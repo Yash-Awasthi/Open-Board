@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -25,6 +27,91 @@ type upState struct {
 	TunnelPID  int    `json:"tunnel_pid,omitempty"`
 	Tunnel     string `json:"tunnel,omitempty"`
 	PublicURL  string `json:"public_url,omitempty"`
+}
+
+// defaultDir is one board per user, so the same history shows up no matter which
+// folder a command or app starts in. An existing ./.board still wins.
+func defaultDir() string {
+	if dir := os.Getenv("OB_DIR"); dir != "" {
+		return dir
+	}
+	if info, err := os.Stat(".board"); err == nil && info.IsDir() {
+		return ".board"
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ".board"
+	}
+	return filepath.Join(home, ".open-board")
+}
+
+// localPort returns the port of a plain-HTTP loopback server URL, or 0.
+func localPort(server string) int {
+	u, err := url.Parse(server)
+	if err != nil || u.Scheme != "http" || (u.Hostname() != "127.0.0.1" && u.Hostname() != "localhost") {
+		return 0
+	}
+	port, _ := strconv.Atoi(u.Port())
+	return port
+}
+
+func brokerPID(port int) int {
+	c := &http.Client{Timeout: 700 * time.Millisecond}
+	resp, err := c.Get(fmt.Sprintf("http://127.0.0.1:%d/api/health", port))
+	if err != nil {
+		return 0
+	}
+	defer resp.Body.Close()
+	var out struct {
+		PID int `json:"pid"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&out)
+	return out.PID
+}
+
+// autostart brings up the local broker for `ob mcp`, so an app works without a
+// prior `ob up`. OB_AUTOSTART=0 turns it off. Failures go to stderr; the tools
+// then report that the broker is unreachable.
+func autostart(g global) {
+	port := localPort(g.server)
+	if port == 0 || os.Getenv("OB_AUTOSTART") == "0" || healthy(port) {
+		return
+	}
+	if err := startBroker(port, g.channel); err != nil {
+		fmt.Fprintln(os.Stderr, "autostart:", err)
+	}
+}
+
+func startBroker(port int, channel string) error {
+	abs, err := filepath.Abs(defaultDir())
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(abs, 0o755); err != nil {
+		return err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	pid, err := startDetached(exe, []string{"serve", "--port", fmt.Sprint(port), "--dir", abs, "--channel", channel}, filepath.Join(abs, "serve.log"))
+	if err != nil {
+		return err
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !healthy(port) {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("broker did not answer on port %d; see %s", port, filepath.Join(abs, "serve.log"))
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	// Several apps can start at once; only the one whose broker won the port records it.
+	if brokerPID(port) == pid {
+		state := readUpState(abs)
+		state.Dir, state.Port, state.ServePID = abs, port, pid
+		return writeUpState(abs, state)
+	}
+	return nil
 }
 
 func upStatePath(dir string) string { return filepath.Join(dir, "up.json") }
@@ -103,7 +190,7 @@ func cmdUp(g global, args []string) int {
 	fs := newFlags("up")
 	port := fs.Int("port", 4100, "local broker port")
 	publicPort := fs.Int("public-port", 4101, "port serving only /mcp, token required")
-	dir := fs.String("dir", ".board", "board directory")
+	dir := fs.String("dir", defaultDir(), "board directory")
 	tunnel := fs.String("tunnel", envOr("OB_TUNNEL", "none"), "none, quick (random trycloudflare.com URL), named (cloudflare) or ngrok (env OB_TUNNEL)")
 	name := fs.String("tunnel-name", "open-board", "named tunnel to run")
 	hostname := fs.String("hostname", os.Getenv("OB_TUNNEL_HOST"), "fixed public hostname for named or ngrok (env OB_TUNNEL_HOST)")
@@ -261,7 +348,7 @@ func startTunnel(state *upState, kind, name, hostname string) error {
 
 func cmdDown(g global, args []string) int {
 	fs := newFlags("down")
-	dir := fs.String("dir", ".board", "board directory")
+	dir := fs.String("dir", defaultDir(), "board directory")
 	if _, ok := parse(fs, args); !ok {
 		return 2
 	}
