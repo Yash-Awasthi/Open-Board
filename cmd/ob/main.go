@@ -33,6 +33,7 @@ import (
 	"github.com/Yash-Awasthi/open-board/pkg/logfile"
 	"github.com/Yash-Awasthi/open-board/pkg/mcp"
 	"github.com/Yash-Awasthi/open-board/pkg/shellwrites"
+	"github.com/Yash-Awasthi/open-board/pkg/slack"
 	"github.com/Yash-Awasthi/open-board/pkg/slice"
 	"github.com/Yash-Awasthi/open-board/pkg/tasks"
 	"github.com/Yash-Awasthi/open-board/pkg/wake"
@@ -94,6 +95,10 @@ func run(argv []string) int {
 		return cmdFail(g, rest)
 	case "release", "reopen", "cancel":
 		return cmdHandBack(g, cmd, rest)
+	case "role", "rename", "retire", "restore", "invite":
+		return cmdMember(g, cmd, rest)
+	case "slack":
+		return cmdSlack(rest)
 	case "pause", "resume":
 		return cmdPause(g, cmd == "pause", rest)
 	case "lock":
@@ -156,6 +161,11 @@ usage:
   ob reopen <task-id> --as <agent> [--to <agent>] [note...]   # done or failed, to be worked on again
   ob cancel <task-id> --as <agent> [reason...]
   ob run [--cores <n>] [--wait 10m] -- <command> [args...]   # a build or test suite, when there are cores for it
+  ob role <agent> lead|member [note...]       # only leads may then change members, goals and the tasks of others
+  ob rename <agent> <new-name>
+  ob retire <agent> [reason...]               # its tasks go back to the queue; ob restore <agent> undoes it
+  ob invite <name> [--lead] [--room <room>] [--replace] [what to do...]   # prints a join code for a chat
+  ob slack check                              # try out the approvals set up in slack.json
   ob pause | resume                           # stop or go on handing out tasks
   ob lock <path>|#<name> [--task <id>] --as <agent>
   ob unlock <path> [--force] [--as <agent>]
@@ -430,6 +440,14 @@ func cmdServe(g global, args []string) int {
 	defer connectorMgr.Close()
 	srv.Connectors = connectorMgr
 
+	desk, err := slack.NewDesk(filepath.Join(store.Dir(), "slack.json"), daemon.Printf)
+	if err != nil {
+		daemon.Printf("slack approvals are off: %v", err)
+		fmt.Fprintf(os.Stderr, "warning: slack approvals are off: %v\n", err)
+	} else if desk != nil {
+		srv.Approver = desk
+	}
+
 	supervisor := agents.NewSupervisor(registry, store.Dir())
 	supervisor.Logf = daemon.Printf
 	supervisor.OnFailure = func(e agents.Exit) {
@@ -475,6 +493,9 @@ func cmdServe(g global, args []string) int {
 			srv.SendSystem(ch, fmt.Sprintf("reclaimed %d expired task lease(s)", n))
 			daemon.Printf("channel %s: reclaimed %d expired task lease(s)", ch, n)
 		},
+	}
+	if desk != nil {
+		go desk.Run(ctx)
 	}
 	go reaper.Run(ctx)
 	go store.RunBackups(ctx)

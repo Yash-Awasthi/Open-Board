@@ -92,6 +92,10 @@ func (s *Server) handleAgentRun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if agent, err := member(d, agent); err != nil {
+		writeBoardErr(w, fmt.Errorf("%s cannot run: %w", agent, err))
+		return
+	}
 	t, err := d.ClaimTask(req.TaskID, agent, tasks.NormalizeLease(supervisedLease))
 	if err != nil {
 		writeBoardErr(w, err)

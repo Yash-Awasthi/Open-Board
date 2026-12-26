@@ -458,11 +458,15 @@ func (s *session) join(ctx context.Context, client string) {
 	if agent != "" && s.c != nil {
 		// Best effort: the board may not be running yet; tools report that clearly.
 		regCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		var joined struct{ Agent struct{ Name string } }
 		_ = s.c.call(regCtx, http.MethodPost, "/api/agents", map[string]any{
 			"name": agent, "caps": "chat,mcp", "pid": s.c.PID, "session": s.c.Session, "host_pid": s.c.HostPID,
 			"folder": s.folder(),
-		}, nil)
+		}, &joined)
 		cancel()
+		if joined.Agent.Name != "" {
+			s.rename(agent, joined.Agent.Name)
+		}
 	}
 }
 
@@ -486,7 +490,9 @@ func (s *session) freeName(ctx context.Context, want string) string {
 			PID     int    `json:"pid"`
 			Alive   bool   `json:"alive"`
 			Session string `json:"session"`
+			Retired bool   `json:"retired"`
 		} `json:"agents"`
+		Aliases map[string]string `json:"aliases"`
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -497,9 +503,14 @@ func (s *session) freeName(ctx context.Context, want string) string {
 	for _, a := range out.Agents {
 		taken[a.Name] = a.Alive && a.PID != s.c.PID
 		ours := a.Name == want || strings.HasPrefix(a.Name, want+"-")
-		if ours && !taken[a.Name] && a.Session != "" && a.Session == s.c.Session {
+		// A name that the session was given on the board does not resemble its app's.
+		if (ours || s.c.Agent == "") && !taken[a.Name] && a.Session != "" && a.Session == s.c.Session {
 			return a.Name
 		}
+		taken[a.Name] = taken[a.Name] || a.Retired
+	}
+	for old, name := range out.Aliases {
+		taken[old] = taken[old] || taken[name]
 	}
 	name := want
 	for i := 2; taken[name]; i++ {

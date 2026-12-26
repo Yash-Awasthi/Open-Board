@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/Yash-Awasthi/open-board/pkg/ws"
 )
 
 // server plays an app server with the given open sessions, and returns its
@@ -37,7 +39,7 @@ func server(t *testing.T, status string, open ...string) (string, func() []strin
 			return
 		}
 		fmt.Fprintf(conn, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n",
-			acceptKey(req.Header.Get("Sec-WebSocket-Key")))
+			ws.AcceptKey(req.Header.Get("Sec-WebSocket-Key")))
 		frame := func(first byte, data string) {
 			head := []byte{first, byte(len(data))}
 			if len(data) > 125 {

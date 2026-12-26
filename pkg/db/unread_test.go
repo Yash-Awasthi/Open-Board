@@ -29,7 +29,7 @@ func TestMigrateV2(t *testing.T) {
 		ALTER TABLE tasks DROP COLUMN version;
 		ALTER TABLE tasks DROP COLUMN lost;
 		DROP TABLE settings;
-		PRAGMA user_version = 2;`); err != nil {
+		ALTER TABLE agents DROP COLUMN role; ALTER TABLE agents DROP COLUMN retired; ALTER TABLE agents DROP COLUMN ousted; PRAGMA user_version = 2;`); err != nil {
 		t.Fatal(err)
 	}
 	d.Close()
@@ -64,7 +64,7 @@ func TestMigrateV3(t *testing.T) {
 		ALTER TABLE tasks DROP COLUMN version;
 		ALTER TABLE tasks DROP COLUMN lost;
 		DROP TABLE settings;
-		PRAGMA user_version = 3;`); err != nil {
+		ALTER TABLE agents DROP COLUMN role; ALTER TABLE agents DROP COLUMN retired; ALTER TABLE agents DROP COLUMN ousted; PRAGMA user_version = 3;`); err != nil {
 		t.Fatal(err)
 	}
 	d.Close()
@@ -95,7 +95,7 @@ func TestMigrateV4(t *testing.T) {
 		ALTER TABLE tasks DROP COLUMN version;
 		ALTER TABLE tasks DROP COLUMN lost;
 		DROP TABLE settings;
-		PRAGMA user_version = 4;`); err != nil {
+		ALTER TABLE agents DROP COLUMN role; ALTER TABLE agents DROP COLUMN retired; ALTER TABLE agents DROP COLUMN ousted; PRAGMA user_version = 4;`); err != nil {
 		t.Fatal(err)
 	}
 	d.Close()
@@ -120,7 +120,7 @@ func TestMigrateV5(t *testing.T) {
 	}
 	if _, err := d.conn.Exec(`ALTER TABLE tasks DROP COLUMN author; ALTER TABLE tasks DROP COLUMN due; ALTER TABLE tasks DROP COLUMN due_at; ALTER TABLE tasks DROP COLUMN late; ALTER TABLE tasks DROP COLUMN offered;
 		ALTER TABLE tasks DROP COLUMN version;
-		ALTER TABLE tasks DROP COLUMN lost; DROP TABLE settings; PRAGMA user_version = 5;`); err != nil {
+		ALTER TABLE tasks DROP COLUMN lost; DROP TABLE settings; ALTER TABLE agents DROP COLUMN role; ALTER TABLE agents DROP COLUMN retired; ALTER TABLE agents DROP COLUMN ousted; PRAGMA user_version = 5;`); err != nil {
 		t.Fatal(err)
 	}
 	d.Close()
@@ -146,7 +146,7 @@ func TestMigrateV6(t *testing.T) {
 	if _, err := d.CreateTask("T1", "c", "s", "parse", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.conn.Exec(`ALTER TABLE tasks DROP COLUMN author; ALTER TABLE tasks DROP COLUMN due; ALTER TABLE tasks DROP COLUMN due_at; ALTER TABLE tasks DROP COLUMN late; ALTER TABLE tasks DROP COLUMN offered; ALTER TABLE tasks DROP COLUMN version; PRAGMA user_version = 6;`); err != nil {
+	if _, err := d.conn.Exec(`ALTER TABLE tasks DROP COLUMN author; ALTER TABLE tasks DROP COLUMN due; ALTER TABLE tasks DROP COLUMN due_at; ALTER TABLE tasks DROP COLUMN late; ALTER TABLE tasks DROP COLUMN offered; ALTER TABLE tasks DROP COLUMN version; ALTER TABLE agents DROP COLUMN role; ALTER TABLE agents DROP COLUMN retired; ALTER TABLE agents DROP COLUMN ousted; PRAGMA user_version = 6;`); err != nil {
 		t.Fatal(err)
 	}
 	d.Close()
@@ -210,7 +210,7 @@ func TestMigrateV7(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := d.conn.Exec(`ALTER TABLE tasks DROP COLUMN author; ALTER TABLE tasks DROP COLUMN due;
-		ALTER TABLE tasks DROP COLUMN due_at; ALTER TABLE tasks DROP COLUMN late; PRAGMA user_version = 7;`); err != nil {
+		ALTER TABLE tasks DROP COLUMN due_at; ALTER TABLE tasks DROP COLUMN late; ALTER TABLE agents DROP COLUMN role; ALTER TABLE agents DROP COLUMN retired; ALTER TABLE agents DROP COLUMN ousted; PRAGMA user_version = 7;`); err != nil {
 		t.Fatal(err)
 	}
 	d.Close()
@@ -262,5 +262,31 @@ func TestDueTime(t *testing.T) {
 	}
 	if overdue(time.Hour) != 1 {
 		t.Fatal("the next holder gets a due time of its own")
+	}
+}
+
+func TestMigrateV8(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "board.sqlite")
+	d, err := OpenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpsertAgent("amy", "", 0, "idle"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.conn.Exec(`ALTER TABLE agents DROP COLUMN role; ALTER TABLE agents DROP COLUMN retired; ALTER TABLE agents DROP COLUMN ousted;
+		DROP TABLE aliases; DROP TABLE invites; DROP TABLE goals; PRAGMA user_version = 8;`); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	if d, err = OpenFile(path); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if err := d.Rename("amy", "bea"); err != nil {
+		t.Fatal(err)
+	}
+	if list, err := d.ListAgents(); err != nil || len(list) != 1 || list[0].Name != "bea" || list[0].Retired {
+		t.Fatalf("after the upgrade: %+v %v", list, err)
 	}
 }

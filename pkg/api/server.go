@@ -45,6 +45,7 @@ type Server struct {
 	Supervisor *agents.Supervisor
 	Connectors *connectors.Manager
 	Station    *station.Station
+	Approver   Approver // nil unless Slack is set up
 	Log        Logger
 	// MCP, when set, serves Streamable HTTP MCP at /mcp.
 	MCP http.Handler
@@ -169,6 +170,8 @@ func (s *Server) Handler(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/pause", s.handlePause)
 	mux.HandleFunc("/api/receipts", s.handleReceipts)
 	mux.HandleFunc("/api/run", s.handleRun)
+	mux.HandleFunc("/api/members", s.handleMembers)
+	mux.HandleFunc("/api/approve", s.handleApprove)
 	mux.HandleFunc("/api/join", s.handleJoin)
 	mux.HandleFunc("/api/connectors", s.handleConnectors)
 	mux.HandleFunc("/api/connectors/tools", s.handleConnectorTools)
@@ -263,6 +266,10 @@ func writeBoardErr(w http.ResponseWriter, err error) {
 		writeErr(w, be.code, be.msg)
 	case errors.As(err, &held):
 		writeErr(w, http.StatusConflict, held.Error())
+	case errors.Is(err, db.ErrNoMember), errors.Is(err, db.ErrBadInvite):
+		writeErr(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, db.ErrNameTaken), errors.Is(err, db.ErrStillThere):
+		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, locks.ErrPattern):
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, db.ErrTaskNotFound):
@@ -666,13 +673,19 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if actor, err = member(d, actor); err != nil {
+		writeBoardErr(w, err)
+		return
+	}
+	retired := follow(d, parsed.Mentions)
+
 	warnings := []string{}
 	locker := locks.New(d)
 	verb := parsed.Verb
 	taskID := grammar.TaskRef(parsed.Argument)
 
 	// A verb that changes the board runs again: its effect may have been undone.
-	acts := slices.Contains([]string{"claim", "lock", "unlock", "working", "done", "failed", "review-ok", "review-fail"}, verb)
+	acts := slices.Contains([]string{"claim", "lock", "unlock", "working", "done", "failed", "review-ok", "review-fail", "goal"}, verb)
 	if req.Once && !acts {
 		earlier, err := d.SentAlready(req.Thread, actor, parsed.Raw, time.Now().Add(-sendRepeat))
 		if err != nil {
@@ -683,13 +696,18 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 			away, unknown, quiet := s.absent(d, parsed.Mentions)
 			writeJSON(w, http.StatusOK, map[string]any{
 				"event": earlier, "warnings": warnings, "away": away, "unknown": unknown, "quiet": quiet, "repeated": true,
-				"asking": s.askingAmong(channel, parsed.Mentions), "limited": s.limits.among(channel, parsed.Mentions, time.Now()),
+				"asking": s.askingAmong(channel, parsed.Mentions), "limited": s.limits.among(channel, parsed.Mentions, time.Now()), "retired": retired,
 			})
 			return
 		}
 	}
 
 	switch verb {
+	case "goal":
+		if err := setGoal(d, req.Thread, actor, parsed); err != nil {
+			writeBoardErr(w, err)
+			return
+		}
 	case "claim":
 		if _, err := s.claim(d, taskID, actor, tasks.DefaultLeaseSeconds); err != nil {
 			writeBoardErr(w, err)
@@ -797,7 +815,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	away, unknown, quiet := s.absent(d, parsed.Mentions)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"event": event, "warnings": warnings, "away": away, "unknown": unknown, "quiet": quiet,
-		"asking": s.askingAmong(channel, parsed.Mentions), "limited": s.limits.among(channel, parsed.Mentions, time.Now()),
+		"asking": s.askingAmong(channel, parsed.Mentions), "limited": s.limits.among(channel, parsed.Mentions, time.Now()), "retired": retired,
 	})
 }
 
@@ -865,6 +883,9 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 	for {
 		// Take the signal before reading so a post between read and wait is not missed.
 		signal := s.postSignal()
+		if now, err := d.Standing(agent, 0); err == nil {
+			agent = now.Name // it may be renamed while it waits
+		}
 		var err error
 		if anywhere {
 			if thread, err = unreadRoom(d, agent); err != nil {
@@ -1130,6 +1151,11 @@ func (s *Server) createTask(d *db.DB, channel string, req taskRequest) (*db.Task
 	if task.Assignee, err = assignee(req.For); err != nil {
 		return nil, err
 	}
+	if task.Assignee != "" {
+		if task.Assignee, err = member(d, task.Assignee); err != nil {
+			return nil, err
+		}
+	}
 	add := func() (*db.Task, error) {
 		t, err := d.AddTask(task)
 		if err != nil {
@@ -1218,6 +1244,10 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 	}
 	var t *db.Task
 	var err error
+	if req.Agent, err = member(d, req.Agent); err != nil {
+		writeBoardErr(w, err)
+		return
+	}
 	if req.TaskID != "" {
 		t, err = s.claim(d, req.TaskID, req.Agent, tasks.NormalizeLease(req.Lease))
 		if errors.Is(err, db.ErrTaskTaken) && s.requeueAbandoned(d, req.TaskID, req.Agent) {
@@ -1403,6 +1433,11 @@ func (s *Server) handleLocks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "path and agent are required")
 			return
 		}
+		var err error
+		if req.Agent, err = member(d, req.Agent); err != nil {
+			writeBoardErr(w, err)
+			return
+		}
 		wait := time.Duration(min(max(req.Wait, 0), 300)) * time.Second
 		lock, err := s.acquireLock(r.Context(), d, channel, req.Path, req.Task, req.Agent, wait)
 		if err != nil {
@@ -1499,6 +1534,9 @@ func (s *Server) maybeWake(d *db.DB, channel, thread string, mentions []string, 
 			continue
 		}
 		name := strings.TrimPrefix(mention, "@")
+		if now, err := d.Standing(name, 0); err == nil && now.Retired {
+			continue
+		}
 		if agent, err := d.GetAgent(name); err == nil && agent.State == "working" {
 			continue
 		}
@@ -1562,6 +1600,16 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 			writeBoardErr(w, err)
 			return
 		}
+		goals, err := d.Goals()
+		if err != nil {
+			writeBoardErr(w, err)
+			return
+		}
+		aliases, err := d.Aliases()
+		if err != nil {
+			writeBoardErr(w, err)
+			return
+		}
 		views := agentViews(list)
 		s.mu.Lock()
 		for i := range views {
@@ -1580,7 +1628,7 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 				views[i].UnreadSince = &since
 			}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"agents": views, "running": processViews(s.Supervisor), "runs": s.Station.List()})
+		writeJSON(w, http.StatusOK, map[string]any{"agents": views, "running": processViews(s.Supervisor), "runs": s.Station.List(), "goals": goals, "aliases": aliases})
 	case http.MethodPost:
 		var req struct {
 			Name string `json:"name"`
@@ -1597,6 +1645,9 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 		if !validActor(req.Name) {
 			writeErr(w, http.StatusBadRequest, "name is required (max 64, no whitespace)")
 			return
+		}
+		if now, err := d.Standing(req.Name, 0); err == nil {
+			req.Name = now.Name
 		}
 		if req.Caps == "" {
 			req.Caps = "fs:read,fs:write,cmd:run"

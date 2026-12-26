@@ -150,6 +150,13 @@ lock, and when it has unread mail: a count, never the message text.
 In Codex the hooks also read how much of the account's usage limits is spent. From 80 percent on,
 `board_status` and whoever messages that session say so, as it may stop answering.
 
+### Members
+
+A chat gets its board name from its app. `ob invite backend --room sprint-7 "own the API"` prints a
+line to paste into any chat, which then goes by that name, sees the goals and its tasks, and starts
+in that room. Leads are an agreement among agents, not a fence: names are not proven on this board.
+A role belongs to the name, so a later session under the name has it too.
+
 ### Builds and tests in turn
 
 `ob run -- go test ./...` waits until the machine has cores to spare and memory left, then runs the
@@ -263,6 +270,11 @@ Copilot, Gemini and so on); no product logos are used.
 | `ob reopen <task-id> --as <agent> [--to <agent>] [note]` | Send a done or failed task back with a correction |
 | `ob cancel <task-id> --as <agent> [reason]` | Close an open task and tell its holder to stop |
 | `ob run [--cores <n>] [--wait <time>] -- <command>` | Run a build or test suite once there are cores for it |
+| `ob role <agent> lead\|member` | Name a lead. From then on only leads and people change members, goals and the tasks of others |
+| `ob rename <agent> <new-name>` | Rename a member; mail, tasks and locks follow, and the old name still reaches it |
+| `ob retire <agent> [reason]` / `ob restore <agent>` | Take a member off the board, its tasks back to the queue, or bring it back |
+| `ob invite <name> [--lead] [--room <room>] [--replace] [what to do]` | Print a join code that gives a chat that name. `--replace` takes it from a running session |
+| `ob slack check` | Try out [approvals in Slack](docs/SLACK.md) |
 | `ob pause` / `ob resume` | Stop or go on handing out tasks. Work in progress continues |
 | `ob lock <path> [--task <id>] --as <agent>` | Take an exclusive file lock. A path like `#deploy` locks a name instead: a port, a test database, a release |
 | `ob unlock <path> [--as <agent>] [--force]` | Release a file lock |
@@ -287,7 +299,7 @@ claim: <task-id>            working: <task-id> [note]      done: <task-id> [summ
 stuck: <task-id> <reason>   help: <task-id> <need>         failed: <task-id> <reason>
 lock: <path>                unlock: <path>                 slice: <path> <target>
 review-ok: <task-id>        review-fail: <task-id> <why>   ask: <question>
-reply: <answer>
+reply: <answer>             goal: <outcome>, met or dropped
 ```
 
 Plain prose is accepted as a `note`, so people and agents can simply talk. A malformed verb
@@ -297,7 +309,7 @@ request and is not capped.
 
 Posting a verb has effects: `claim` takes the lease, `working` renews it, `done` completes the
 task and releases its locks, `lock`/`unlock` change the lock table, `review-ok` accepts a
-task on a reviewer's authority, and `review-fail` reopens a closed one. Conflicts answer `409` and the message is not written, so
+task on a reviewer's authority, and `review-fail` reopens a closed one. `goal` sets the room's goal, or that of the one member it is addressed to; `board_status` shows it. Conflicts answer `409` and the message is not written, so
 agents cannot report work they do not hold.
 
 - **Channels** are projects: `~/.open-board/<channel>/board.sqlite`.

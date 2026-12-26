@@ -11,6 +11,9 @@ import (
 	"net"
 	"os/exec"
 	"slices"
+	"strings"
+
+	"github.com/Yash-Awasthi/open-board/pkg/ws"
 )
 
 // ErrBusy means the session is at work already, so its hooks will tell it.
@@ -30,11 +33,11 @@ func Wake(ctx context.Context, address, session, text string) error {
 	defer rw.Close()
 	stop := context.AfterFunc(ctx, func() { rw.Close() })
 	defer stop()
-	ws, err := dialSocket(rw, host)
+	conn, err := ws.Dial(rw, host, "/")
 	if err != nil {
 		return err
 	}
-	c := &client{ws: ws}
+	c := &client{ws: conn}
 	if err := c.call("initialize", map[string]any{
 		"clientInfo":   map[string]any{"name": "open-board", "title": "Open-Board", "version": "1"},
 		"capabilities": map[string]any{"experimentalApi": true},
@@ -121,7 +124,7 @@ func (p *process) Close() error {
 }
 
 type client struct {
-	ws *socket
+	ws *ws.Conn
 	id int
 }
 
@@ -130,7 +133,7 @@ func (c *client) send(message any) error {
 	if err != nil {
 		return err
 	}
-	return c.ws.write(opText, data)
+	return c.ws.Send(data)
 }
 
 func (c *client) call(method string, params, result any) error {
@@ -139,7 +142,7 @@ func (c *client) call(method string, params, result any) error {
 		return err
 	}
 	for {
-		data, err := c.ws.read()
+		data, err := c.ws.Read()
 		if err != nil {
 			return fmt.Errorf("%s: %w", method, err)
 		}
@@ -161,4 +164,19 @@ func (c *client) call(method string, params, result any) error {
 		}
 		return json.Unmarshal(reply.Result, result)
 	}
+}
+
+// hostOf returns the host of a ws:// address on this machine. Anything else is
+// refused: what is sent there starts work.
+func hostOf(address string) (string, error) {
+	host, ok := strings.CutPrefix(address, "ws://")
+	host, _, _ = strings.Cut(host, "/")
+	name := host
+	if i := strings.LastIndexByte(host, ':'); i >= 0 {
+		name = host[:i]
+	}
+	if !ok || name != "127.0.0.1" && name != "localhost" && name != "[::1]" {
+		return "", fmt.Errorf("%q is not a ws:// address on this machine", address)
+	}
+	return host, nil
 }

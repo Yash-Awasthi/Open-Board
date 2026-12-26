@@ -105,7 +105,7 @@ func toolDefinitions(opts Options, maxWait int) []map[string]any {
 		tool("chat_send", "Message agents or people. With wait, block for the reply.",
 			map[string]any{
 				"to":      str("Name(s), comma separated, or all. Omit to post to the room"),
-				"message": str("Text. Start with summary: to sum up the room"),
+				"message": str("Text. Start with summary: or goal: to set the room's"),
 				"room":    str("Default: last one read"),
 				"wait":    num(fmt.Sprintf("Seconds, max %d", maxWait)),
 			}, "message"),
@@ -133,7 +133,7 @@ func toolDefinitions(opts Options, maxWait int) []map[string]any {
 				"priority": num("0 urgent to 3, default 2"),
 				"to":       str("Who does it"),
 				"due":      num("Minutes allowed"),
-				"note":     str("What changed, is left or went wrong"),
+				"note":     str("What changed, is left or failed"),
 				"wait":     num("For claim: seconds"),
 			}, "op"),
 		tool("board_lock", "Lock files, folders or a #name before use. release frees them; without paths, all yours.",
@@ -192,6 +192,9 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 	c := s.c
 	if c == nil {
 		return "", fmt.Errorf("no broker configured")
+	}
+	if err := s.standing(ctx); err != nil {
+		return "", err
 	}
 	if !showsTask(name, raw) {
 		if text, stop, err := gateWrite(name, raw, s.opts); stop {
@@ -272,6 +275,9 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 	if err := decode(raw, &a); err != nil {
 		return "", err
 	}
+	if code, ok := joinCode(a.Message); ok {
+		return s.redeem(ctx, code)
+	}
 	room := or(a.Room, s.lastRoom())
 	names := recipients(a.To)
 	if slices.Contains(names, s.me()) {
@@ -305,7 +311,12 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 	among := func(list []string) []string {
 		return slices.DeleteFunc(slices.Clone(names), func(n string) bool { return !slices.Contains(list, n) })
 	}
+	retired := among(posts.retired)
+	if len(retired) > 0 {
+		sent += "\nretired, so will not answer: @" + strings.Join(retired, " @")
+	}
 	away, unknown := among(posts.away), among(posts.unknown)
+	away = slices.DeleteFunc(away, func(n string) bool { return slices.Contains(retired, n) })
 	if quiet := among(posts.quiet); len(quiet) > 0 {
 		sent += "\nhas old mail unread, so may be slow: @" + strings.Join(quiet, " @")
 	}
@@ -319,7 +330,7 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 	}
 	sent += s.unreached(ctx, away, unknown)
 	// Nobody who is away can answer, so waiting for them only burns time.
-	if a.Wait <= 0 || len(away)+len(unknown) == len(names) {
+	if a.Wait <= 0 || len(away)+len(unknown)+len(retired) == len(names) {
 		return sent, nil
 	}
 
@@ -628,6 +639,7 @@ func (s *session) status(ctx context.Context, raw json.RawMessage) (string, erro
 		Locks   []lockRow   `json:"locks"`
 		Threads []threadRow `json:"threads"`
 		Runs    []runRow    `json:"runs"`
+		Goals   []goalRow   `json:"goals"`
 	}
 	q := url.Values{"state": {or(a.State, "open")}, "limit": {fmt.Sprint(maxTaskLines)}}
 	if a.Room != "" {
@@ -645,7 +657,7 @@ func (s *session) status(ctx context.Context, raw json.RawMessage) (string, erro
 	if out.Paused {
 		parts = append(parts, "board paused: no task is handed out")
 	}
-	for _, part := range []string{formatTasks(out.Tasks, out.More, out.Closed, s.project()), s.formatLocks(out.Locks), formatRuns(out.Runs), formatThreads(out.Threads)} {
+	for _, part := range []string{formatGoals(out.Goals, a.Room), formatTasks(out.Tasks, out.More, out.Closed, s.project()), s.formatLocks(out.Locks), formatRuns(out.Runs), formatThreads(out.Threads)} {
 		if part != "" {
 			parts = append(parts, part)
 		}
@@ -901,7 +913,7 @@ func (s *session) chatSend(ctx context.Context, room string, names []string, mes
 		sent.repeated = sent.repeated && reply.Repeated
 		sent.ids, sent.warnings = append(sent.ids, reply.Event.ID), append(sent.warnings, reply.Warnings...)
 		sent.away, sent.unknown, sent.quiet, sent.asking = reply.Away, reply.Unknown, reply.Quiet, reply.Asking
-		sent.limited = reply.Limited
+		sent.limited, sent.retired = reply.Limited, reply.Retired
 	}
 	return sent, nil
 }
@@ -914,6 +926,7 @@ type posted struct {
 	quiet    []string
 	asking   []string
 	limited  map[string]usageLimit
+	retired  []string
 	repeated bool // every part had been posted before
 }
 
@@ -927,6 +940,7 @@ type postReply struct {
 	Asking   []string `json:"asking"`
 
 	Limited map[string]usageLimit `json:"limited"`
+	Retired []string              `json:"retired"`
 }
 
 func (s *session) post(ctx context.Context, room, content string, once bool) (out postReply, err error) {

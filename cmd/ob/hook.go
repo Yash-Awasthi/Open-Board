@@ -20,6 +20,7 @@ import (
 	codexapp "github.com/Yash-Awasthi/open-board/pkg/codex"
 	"github.com/Yash-Awasthi/open-board/pkg/mcp"
 	"github.com/Yash-Awasthi/open-board/pkg/shellwrites"
+	"github.com/Yash-Awasthi/open-board/pkg/slack"
 )
 
 // wakeExit is the exit code that makes Claude Code wake the session and show it
@@ -98,6 +99,18 @@ func cmdHook(g global, client ...string) int {
 	case "PermissionRequest", "Notification": // it waits for its user
 		c.http.Timeout = 2 * time.Second
 		setAsking(c, in, true, hosts...)
+		if in.Event == "PermissionRequest" {
+			app := "Claude Code"
+			if codex {
+				app = "Codex"
+			}
+			c.http.Timeout = approvalWait
+			if out := askElsewhere(c, app, in, data); out != nil {
+				_ = json.NewEncoder(os.Stdout).Encode(out)
+				c.http.Timeout = 2 * time.Second
+				setAsking(c, in, false, hosts...)
+			}
+		}
 	case "PostToolUse": // the user has answered
 		c.http.Timeout = 2 * time.Second
 		setAsking(c, in, false, hosts...)
@@ -135,6 +148,48 @@ func cmdHook(g global, client ...string) int {
 		}
 	}
 	return 0
+}
+
+// approvalWait outlasts the longest time the broker holds a question.
+const approvalWait = 320 * time.Second
+
+// askElsewhere puts a permission prompt for a shell command to the user in Slack,
+// if that is set up, and returns the answer for the app. Without one the app asks.
+func askElsewhere(c *apiClient, app string, in hookInput, data []byte) any {
+	if in.ToolName != "Bash" && in.ToolName != "PowerShell" {
+		return nil
+	}
+	// The names are compared here because encoding/json ignores case: a "COMMAND"
+	// could show one thing while another runs. A field that is not known may change
+	// how the command runs, such as outside the sandbox.
+	var raw struct {
+		Input map[string]json.RawMessage `json:"tool_input"`
+	}
+	if json.Unmarshal(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")), &raw) != nil {
+		return nil
+	}
+	for name := range raw.Input {
+		if name != "command" && name != "description" && name != "timeout" {
+			return nil
+		}
+	}
+	var command string
+	if json.Unmarshal(raw.Input["command"], &command) != nil {
+		return nil
+	}
+	var out struct{ Decision string }
+	if c.do(http.MethodPost, "/api/approve", slack.Request{App: app, Folder: in.CWD, Command: command}, &out) != nil {
+		return nil
+	}
+	decision := map[string]any{"behavior": out.Decision}
+	switch out.Decision {
+	case slack.Allow:
+	case slack.Deny:
+		decision["message"] = "The user denied this command."
+	default:
+		return nil
+	}
+	return map[string]any{"hookSpecificOutput": map[string]any{"hookEventName": "PermissionRequest", "decision": decision}}
 }
 
 // hookSelf finds the board agent of the session the hook runs for. The session

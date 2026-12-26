@@ -1,7 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"github.com/Yash-Awasthi/open-board/pkg/api"
+	"github.com/Yash-Awasthi/open-board/pkg/slack"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -163,5 +167,60 @@ func TestSendersHearOfAPermissionPrompt(t *testing.T) {
 		if _, code := hookOutput(t, g, event(step.event), step.client...); code != 0 || asking() != step.want {
 			t.Errorf("after %s %v: exit %d, waiting %v", step.event, step.client, code, !step.want)
 		}
+	}
+}
+
+type fixedAnswer struct {
+	decision string
+	asked    []slack.Request
+}
+
+func (f *fixedAnswer) Ask(_ context.Context, r slack.Request) string {
+	f.asked = append(f.asked, r)
+	return f.decision
+}
+
+func TestPermissionPromptsCanBeAnsweredElsewhere(t *testing.T) {
+	store, err := api.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := api.NewServer(store, "default")
+	ts := httptest.NewServer(srv.Handler(nil))
+	t.Cleanup(func() { ts.Close(); store.Close() })
+	g, dir := global{server: ts.URL, channel: "default"}, t.TempDir()
+	event := func(tool string, input map[string]any) map[string]any {
+		return map[string]any{"session_id": "s1", "hook_event_name": "PermissionRequest", "cwd": dir, "tool_name": tool, "tool_input": input}
+	}
+	plain := map[string]any{"command": "make", "description": "build", "timeout": 1000}
+	if out, code := hookOutput(t, g, event("Bash", plain)); out != "" || code != 0 {
+		t.Fatalf("without Slack: %q %d", out, code)
+	}
+	desk := &fixedAnswer{decision: "allow"}
+	srv.Approver = desk
+	if out, _ := hookOutput(t, g, event("Bash", plain)); !strings.Contains(out, `"behavior":"allow"`) || !strings.Contains(out, `"hookEventName":"PermissionRequest"`) {
+		t.Fatalf("allowed: %q", out)
+	}
+	if len(desk.asked) != 1 || desk.asked[0].Command != "make" || desk.asked[0].App != "Claude Code" || desk.asked[0].Folder != dir {
+		t.Fatalf("asked: %+v", desk.asked)
+	}
+	for name, in := range map[string]map[string]any{
+		"another tool":     event("Write", map[string]any{"file_path": "x"}),
+		"other capitals":   event("Bash", map[string]any{"command": "make", "COMMAND": "ls"}),
+		"no sandbox":       event("Bash", map[string]any{"command": "make", "dangerouslyDisableSandbox": true}),
+		"holds a key":      event("Bash", map[string]any{"command": "curl -H ghp_" + strings.Repeat("a1", 20)}),
+		"without a string": event("Bash", map[string]any{"command": []string{"make"}}),
+	} {
+		if out, code := hookOutput(t, g, in); out != "" || code != 0 || len(desk.asked) != 1 {
+			t.Errorf("%s: %q %d, asked %d times", name, out, code, len(desk.asked))
+		}
+	}
+	desk.decision = "deny"
+	if out, _ := hookOutput(t, g, event("Bash", plain), "codex"); !strings.Contains(out, `"behavior":"deny"`) || desk.asked[1].App != "Codex" {
+		t.Fatalf("denied: %q", out)
+	}
+	desk.decision = ""
+	if out, _ := hookOutput(t, g, event("Bash", plain)); out != "" {
+		t.Fatalf("left to the app: %q", out)
 	}
 }

@@ -144,6 +144,9 @@ func (s *Server) handleUnread(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	for {
 		signal := s.postSignal()
+		if now, err := d.Standing(agent, 0); err == nil && now.Name != agent {
+			agent, key = now.Name, channel+"/"+now.Name
+		}
 		threads, err := d.Unread(agent, true)
 		if err == nil && len(threads) > 0 {
 			select {

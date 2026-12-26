@@ -33,6 +33,41 @@ type agentRow struct {
 	UnreadSince time.Time `json:"unread_since"`
 
 	Limit *usageLimit `json:"limit"`
+
+	Role    string `json:"role"`
+	Retired bool   `json:"retired"`
+}
+
+type goalRow struct {
+	Thread string `json:"thread"`
+	Agent  string `json:"agent"`
+	Text   string `json:"text"`
+	Met    bool   `json:"met"`
+}
+
+const maxGoals = 10
+
+// formatGoals lists the goals of room, or of every room.
+func formatGoals(goals []goalRow, room string) string {
+	var lines []string
+	for _, g := range goals {
+		if room != "" && g.Thread != room {
+			continue
+		}
+		if len(lines) == maxGoals {
+			lines = append(lines, "more goals; name a room")
+			break
+		}
+		line := "goal of " + g.Thread
+		if g.Agent != "" {
+			line = "goal of @" + g.Agent + " in " + g.Thread
+		}
+		if g.Met {
+			line += " (met)"
+		}
+		lines = append(lines, line+": "+quote(g.Text))
+	}
+	return strings.Join(lines, "\n")
 }
 
 type usageLimit struct {
@@ -148,15 +183,25 @@ func (t taskRow) line(here string) string {
 // a board keeps every name it ever saw.
 func formatAgents(agents []agentRow, me string, now time.Time) string {
 	lines := []string{"you are @" + me}
-	var offline []string
+	var offline, retired []string
 	for _, a := range agents {
 		if a.Name == me {
+			if a.Role != "" {
+				lines[0] += ", " + a.Role
+			}
+			continue
+		}
+		if a.Retired {
+			retired = append(retired, "@"+a.Name)
 			continue
 		}
 		idle := now.Sub(a.LastSeen)
 		if !a.here(now) {
 			offline = append(offline, "@"+a.Name)
 			continue
+		}
+		if a.Role != "" {
+			a.Name += " (" + a.Role + ")"
 		}
 		line := "@" + a.Name + " waiting for a message"
 		if !a.Waiting {
@@ -184,6 +229,12 @@ func formatAgents(agents []agentRow, me string, now time.Time) string {
 			offline = append(offline[:maxOffline], fmt.Sprintf("+%d more", n-maxOffline))
 		}
 		lines = append(lines, "offline: "+strings.Join(offline, " "))
+	}
+	if n := len(retired); n > 0 {
+		if n > maxOffline {
+			retired = append(retired[:maxOffline], fmt.Sprintf("+%d more", n-maxOffline))
+		}
+		lines = append(lines, "retired: "+strings.Join(retired, " "))
 	}
 	return strings.Join(lines, "\n")
 }

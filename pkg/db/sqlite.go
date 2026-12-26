@@ -108,6 +108,9 @@ type Agent struct {
 	HostPID int    `json:"host_pid,omitempty"`
 	// Folder is the name of the folder the session works in.
 	Folder string `json:"folder,omitempty"`
+	// Role is lead or empty.
+	Role    string `json:"role,omitempty"`
+	Retired bool   `json:"retired,omitempty"`
 }
 
 // ThreadSummary is one row of the channel's thread list.
@@ -255,6 +258,14 @@ func (d *DB) migrate() error {
 			ALTER TABLE tasks ADD COLUMN due INTEGER NOT NULL DEFAULT 0;
 			ALTER TABLE tasks ADD COLUMN due_at INTEGER;
 			ALTER TABLE tasks ADD COLUMN late INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return err
+		}
+	}
+	if version >= 2 && version < 9 && d.tableExists("agents") {
+		if _, err := tx.Exec(`
+			ALTER TABLE agents ADD COLUMN role TEXT NOT NULL DEFAULT '';
+			ALTER TABLE agents ADD COLUMN retired INTEGER NOT NULL DEFAULT 0;
+			ALTER TABLE agents ADD COLUMN ousted INTEGER NOT NULL DEFAULT 0;`); err != nil {
 			return err
 		}
 	}
@@ -1454,7 +1465,7 @@ func (d *DB) BindAgent(name, session string, hostPID int, folder string) error {
 
 // ListAgents lists registered agents by name.
 func (d *DB) ListAgents() ([]Agent, error) {
-	rows, err := d.conn.Query(`SELECT name, capabilities, COALESCE(pid, 0), COALESCE(state, 'idle'), last_seen, session, host_pid, folder FROM agents ORDER BY name ASC`)
+	rows, err := d.conn.Query(`SELECT name, capabilities, COALESCE(pid, 0), COALESCE(state, 'idle'), last_seen, session, host_pid, folder, role, retired FROM agents ORDER BY name ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1466,7 +1477,7 @@ func (d *DB) ListAgents() ([]Agent, error) {
 			a        Agent
 			lastSeen int64
 		)
-		if err := rows.Scan(&a.Name, &a.Capabilities, &a.PID, &a.State, &lastSeen, &a.Session, &a.HostPID, &a.Folder); err != nil {
+		if err := rows.Scan(&a.Name, &a.Capabilities, &a.PID, &a.State, &lastSeen, &a.Session, &a.HostPID, &a.Folder, &a.Role, &a.Retired); err != nil {
 			return nil, err
 		}
 		a.LastSeen = msToTime(lastSeen)
@@ -1651,7 +1662,34 @@ CREATE TABLE IF NOT EXISTS agents (
 	last_seen INTEGER NOT NULL,
 	session TEXT NOT NULL DEFAULT '',
 	host_pid INTEGER NOT NULL DEFAULT 0,
-	folder TEXT NOT NULL DEFAULT ''
+	folder TEXT NOT NULL DEFAULT '',
+	role TEXT NOT NULL DEFAULT '',
+	retired INTEGER NOT NULL DEFAULT 0,
+	ousted INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS aliases (
+	old TEXT PRIMARY KEY,
+	name TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS invites (
+	code TEXT PRIMARY KEY,
+	name TEXT NOT NULL,
+	role TEXT NOT NULL DEFAULT '',
+	room TEXT NOT NULL DEFAULT '',
+	note TEXT NOT NULL DEFAULT '',
+	by TEXT NOT NULL DEFAULT '',
+	expires INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS goals (
+	thread TEXT NOT NULL,
+	agent TEXT NOT NULL DEFAULT '',
+	text TEXT NOT NULL,
+	met INTEGER NOT NULL DEFAULT 0,
+	author TEXT NOT NULL,
+	PRIMARY KEY (thread, agent)
 );
 `
 

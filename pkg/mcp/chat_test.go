@@ -295,3 +295,91 @@ func TestStatusShowsDueTimesRunsAndLimits(t *testing.T) {
 		t.Errorf("send: %s", sent)
 	}
 }
+
+func TestMembersAndGoals(t *testing.T) {
+	broker := realBroker(t)
+	alpha, beta := startAgent(t, broker.URL, "alpha"), startAgent(t, broker.URL, "beta")
+	call := func(a *agent, tool string, args map[string]any) string {
+		t.Helper()
+		result := a.rpc("tools/call", map[string]any{"name": tool, "arguments": args})["result"].(map[string]any)
+		return result["content"].([]any)[0].(map[string]any)["text"].(string)
+	}
+	say := func(a *agent, to, message string) string {
+		t.Helper()
+		return call(a, "chat_send", map[string]any{"to": to, "message": message})
+	}
+	member := func(want int, body map[string]any) map[string]any {
+		t.Helper()
+		data, _ := json.Marshal(body)
+		resp, err := http.Post(broker.URL+"/api/members", "application/json", bytes.NewReader(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		if resp.StatusCode != want {
+			t.Fatalf("%v: %d %v, want %d", body, resp.StatusCode, out, want)
+		}
+		return out
+	}
+	expect := func(text string, want ...string) {
+		t.Helper()
+		for _, w := range want {
+			if !strings.Contains(text, w) {
+				t.Errorf("lacks %q:\n%s", w, text)
+			}
+		}
+	}
+
+	say(alpha, "", "goal: ship the parser")
+	say(alpha, "beta", "goal: cover it with tests")
+	status := call(beta, "board_status", map[string]any{})
+	expect(status, "goal of chat: ship the parser", "goal of @beta in chat: cover it with tests")
+	say(beta, "", "goal: met")
+	expect(call(beta, "board_status", map[string]any{}), "goal of chat (met): ship the parser")
+	say(beta, "", "goal: dropped")
+	if status = call(beta, "board_status", map[string]any{}); strings.Contains(status, "ship the parser") {
+		t.Errorf("a dropped goal stayed: %s", status)
+	}
+	expect(say(beta, "", "goal: dropped"), "no such goal")
+
+	member(200, map[string]any{"op": "role", "name": "alpha", "role": "lead"})
+	expect(call(alpha, "chat_read", map[string]any{}), "you lead this board now")
+	expect(call(beta, "board_status", map[string]any{}), "@alpha (lead)")
+	expect(say(beta, "", "goal: something else"), "only a lead may set goals: ask @alpha")
+	member(403, map[string]any{"op": "retire", "name": "alpha", "by": "beta"})
+	member(400, map[string]any{"op": "retire", "name": "alpha"})
+	call(alpha, "board_task", map[string]any{"op": "add", "title": "x"})
+	expect(call(beta, "board_task", map[string]any{"op": "cancel", "id": "chat.T1"}), "only a lead may cancel")
+
+	// A renamed session goes on under its new name, also in the middle of a wait.
+	beta.send("tools/call", map[string]any{"name": "chat_read", "arguments": map[string]any{"wait": 10}})
+	time.Sleep(100 * time.Millisecond)
+	member(200, map[string]any{"op": "rename", "name": "beta", "to": "tester", "by": "alpha"})
+	expect(toolText(t, beta.read()), "@tester that is your name now")
+	expect(call(beta, "board_status", map[string]any{}), "you are @tester")
+	say(alpha, "beta", "still there?") // by the old name
+	expect(call(beta, "chat_read", map[string]any{}), "still there?")
+	member(409, map[string]any{"op": "rename", "name": "alpha", "to": "tester"})
+	member(400, map[string]any{"op": "rename", "name": "alpha", "to": "human"})
+
+	// A second session of the app must not end up under the name that was given away.
+	second := startAgent(t, broker.URL, "beta")
+	expect(call(second, "board_status", map[string]any{}), "you are @")
+
+	invited := member(200, map[string]any{"op": "invite", "name": "docs", "room": "manual", "note": "write the guide", "by": "alpha"})
+	gamma := startAgent(t, broker.URL, "gamma")
+	expect(say(gamma, "", "join: WRONG-CODE1"), "unknown, used or expired")
+	joined := say(gamma, "", "Join: "+strings.ToLower(invited["code"].(string)))
+	expect(joined, "you are @docs now, in room manual", "@alpha asks: write the guide")
+	expect(say(gamma, "", "hello"), "in manual")
+	expect(say(alpha, "docs", "welcome"), "sent")
+
+	member(200, map[string]any{"op": "retire", "name": "tester", "note": "thanks", "by": "alpha"})
+	expect(call(beta, "chat_read", map[string]any{}), "you, @tester, have been retired")
+	expect(call(alpha, "chat_send", map[string]any{"to": "tester", "message": "hi", "wait": 20}), "retired, so will not answer: @tester")
+	expect(call(alpha, "board_status", map[string]any{}), "retired: @tester")
+	member(200, map[string]any{"op": "restore", "name": "tester"})
+	expect(call(beta, "board_status", map[string]any{}), "you are @tester")
+}

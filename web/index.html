@@ -1113,7 +1113,7 @@
     if (state.consoleFollow) els.console.scrollTop = els.console.scrollHeight;
   });
 
-  const VERBS = new Set(["claim", "working", "done", "stuck", "help", "failed", "lock", "unlock", "review-ok", "review-fail", "slice", "ask", "reply", "summary", "note"]);
+  const VERBS = new Set(["claim", "working", "done", "stuck", "help", "failed", "lock", "unlock", "review-ok", "review-fail", "slice", "ask", "reply", "summary", "goal", "note"]);
 
   function currentAgent() {
     const chosen = (els.workAgent && els.workAgent.value) || "";

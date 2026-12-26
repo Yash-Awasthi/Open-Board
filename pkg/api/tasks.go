@@ -216,7 +216,7 @@ func (s *Server) handleTaskRelease(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	req, to, ok := decodeNote(w, r)
+	req, to, ok := decodeNote(w, r, d)
 	if !ok {
 		return
 	}
@@ -259,7 +259,7 @@ type noteRequest struct {
 	Version int64 `json:"version"`
 }
 
-func decodeNote(w http.ResponseWriter, r *http.Request) (req noteRequest, to string, ok bool) {
+func decodeNote(w http.ResponseWriter, r *http.Request, d *db.DB) (req noteRequest, to string, ok bool) {
 	if !decodeBody(w, r, &req) {
 		return req, "", false
 	}
@@ -268,6 +268,9 @@ func decodeNote(w http.ResponseWriter, r *http.Request) (req noteRequest, to str
 		return req, "", false
 	}
 	to, err := assignee(req.For)
+	if err == nil && to != "" {
+		to, err = member(d, to)
+	}
 	if err == nil {
 		err = refuseCredentials(req.Note)
 	}
@@ -319,7 +322,7 @@ func (s *Server) handleTaskReopen(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	req, to, ok := decodeNote(w, r)
+	req, to, ok := decodeNote(w, r, d)
 	if !ok {
 		return
 	}
@@ -345,8 +348,16 @@ func (s *Server) handleTaskCancel(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	req, _, ok := decodeNote(w, r)
+	req, _, ok := decodeNote(w, r, d)
 	if !ok {
+		return
+	}
+	before, err := d.GetTask(req.TaskID)
+	if err == nil && before.Author != req.Agent && (before.Owner == nil || *before.Owner != req.Agent) {
+		err = mayManage(d, req.Agent, "cancel the task of others")
+	}
+	if err != nil {
+		writeBoardErr(w, err)
 		return
 	}
 	t, err := d.CancelTask(req.TaskID, req.Version)

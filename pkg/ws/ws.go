@@ -1,4 +1,5 @@
-package codex
+// Package ws is a small WebSocket client (RFC 6455) for JSON messages.
+package ws
 
 import (
 	"bufio"
@@ -10,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
 )
 
 // maxFrame bounds what the other side can make this one hold.
@@ -23,40 +23,41 @@ const (
 	opPong  = 10
 )
 
-// socket is the little of a WebSocket client (RFC 6455) that JSON messages need.
-type socket struct {
+// Conn is an open connection. One goroutine may read while others write.
+type Conn struct {
 	rw io.ReadWriteCloser
 	r  *bufio.Reader
 }
 
-// dialSocket upgrades an open connection.
-func dialSocket(rw io.ReadWriteCloser, host string) (*socket, error) {
+// Dial upgrades an open connection for path, which may hold a query.
+func Dial(rw io.ReadWriteCloser, host, path string) (*Conn, error) {
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return nil, err
 	}
 	key := base64.StdEncoding.EncodeToString(nonce[:])
-	if _, err := fmt.Fprintf(rw, "GET / HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
-		"Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", host, key); err != nil {
+	if _, err := fmt.Fprintf(rw, "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"+
+		"Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n", path, host, key); err != nil {
 		return nil, err
 	}
-	s := &socket{rw: rw, r: bufio.NewReader(rw)}
+	s := &Conn{rw: rw, r: bufio.NewReader(rw)}
 	resp, err := http.ReadResponse(s.r, nil)
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode != http.StatusSwitchingProtocols || resp.Header.Get("Sec-WebSocket-Accept") != acceptKey(key) {
+	if resp.StatusCode != http.StatusSwitchingProtocols || resp.Header.Get("Sec-WebSocket-Accept") != AcceptKey(key) {
 		return nil, fmt.Errorf("no websocket: %s", resp.Status)
 	}
 	return s, nil
 }
 
-func acceptKey(key string) string {
+// AcceptKey is what a server answers to the key of a client.
+func AcceptKey(key string) string {
 	sum := sha1.Sum([]byte(key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
 	return base64.StdEncoding.EncodeToString(sum[:])
 }
 
-func (s *socket) write(op byte, data []byte) error {
+func (s *Conn) write(op byte, data []byte) error {
 	frame := []byte{0x80 | op}
 	switch n := len(data); {
 	case n < 126:
@@ -78,8 +79,14 @@ func (s *socket) write(op byte, data []byte) error {
 	return err
 }
 
-// read returns the next whole text message.
-func (s *socket) read() ([]byte, error) {
+// Send writes one text message.
+func (s *Conn) Send(data []byte) error { return s.write(opText, data) }
+
+// Ping asks the other side for a sign of life, which Read takes in.
+func (s *Conn) Ping() error { return s.write(opPing, nil) }
+
+// Read returns the next whole text message.
+func (s *Conn) Read() ([]byte, error) {
 	var message []byte
 	for {
 		var head [2]byte
@@ -122,19 +129,4 @@ func (s *socket) read() ([]byte, error) {
 	}
 }
 
-func (s *socket) Close() error { return s.rw.Close() }
-
-// hostOf returns the host of a ws:// address on this machine. Anything else is
-// refused: what is sent there starts work.
-func hostOf(address string) (string, error) {
-	host, ok := strings.CutPrefix(address, "ws://")
-	host, _, _ = strings.Cut(host, "/")
-	name := host
-	if i := strings.LastIndexByte(host, ':'); i >= 0 {
-		name = host[:i]
-	}
-	if !ok || name != "127.0.0.1" && name != "localhost" && name != "[::1]" {
-		return "", fmt.Errorf("%q is not a ws:// address on this machine", address)
-	}
-	return host, nil
-}
+func (s *Conn) Close() error { return s.rw.Close() }
