@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -128,8 +129,12 @@ func decode(raw json.RawMessage, v any) error {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
 	}
-	if err := json.Unmarshal(raw, v); err != nil {
-		return fmt.Errorf("invalid arguments: %w", err)
+	// A misspelled argument would otherwise be dropped in silence: a wait that
+	// never waits, a filter that never filters.
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return fmt.Errorf("invalid arguments: %s", strings.TrimPrefix(err.Error(), "json: "))
 	}
 	return nil
 }
@@ -148,6 +153,12 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 	}
 	if text, stop, err := gateWrite(name, raw, s.opts); stop {
 		return text, err
+	}
+	// confirm belongs to the approval step above, not to any tool.
+	var args map[string]json.RawMessage
+	if json.Unmarshal(raw, &args) == nil && args["confirm"] != nil {
+		delete(args, "confirm")
+		raw, _ = json.Marshal(args)
 	}
 	switch name {
 	case "chat_send":
@@ -233,12 +244,19 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 	for _, w := range posts.warnings {
 		sent += "\nwarning: " + w
 	}
-	away := slices.DeleteFunc(slices.Clone(names), func(n string) bool { return !slices.Contains(posts.absent, n) })
+	// The message may mention others in passing; only its recipients matter.
+	among := func(list []string) []string {
+		return slices.DeleteFunc(slices.Clone(names), func(n string) bool { return !slices.Contains(list, n) })
+	}
+	away, unknown := among(posts.away), among(posts.unknown)
 	if len(away) > 0 {
 		sent += "\nnot here now, will read it later: @" + strings.Join(away, " @")
 	}
+	if len(unknown) > 0 {
+		sent += "\nnobody called @" + strings.Join(unknown, " or @") + " has joined" + s.whoIsHere(ctx)
+	}
 	// Nobody who is away can answer, so waiting for them only burns time.
-	if a.Wait <= 0 || len(away) == len(names) {
+	if a.Wait <= 0 || len(away)+len(unknown) == len(names) {
 		return sent, nil
 	}
 
@@ -374,6 +392,26 @@ func formatOld(events []event, forward bool) string {
 		return formatEvents(events[:n]) + fmt.Sprintf("\n(more; use after %d)", events[n-1].ID)
 	}
 	return fmt.Sprintf("(%d older left out)\n", len(events)-n) + formatEvents(events[len(events)-n:])
+}
+
+// whoIsHere lists the reachable agents, to put a misspelled name right.
+func (s *session) whoIsHere(ctx context.Context) string {
+	var out struct {
+		Agents []agentRow `json:"agents"`
+	}
+	if s.c.call(ctx, http.MethodGet, "/api/agents", nil, &out) != nil {
+		return ""
+	}
+	var names []string
+	for _, a := range out.Agents {
+		if a.Name != s.me() && a.here(time.Now()) && len(names) < 10 {
+			names = append(names, "@"+a.Name)
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return "; here: " + strings.Join(names, " ")
 }
 
 // othersWaiting points out that silence may last: agents that all wait for each
@@ -597,7 +635,7 @@ func (s *session) chatSend(ctx context.Context, room string, names []string, mes
 			return sent, err
 		}
 		sent.ids, sent.warnings = append(sent.ids, reply.Event.ID), append(sent.warnings, reply.Warnings...)
-		sent.absent = reply.Absent
+		sent.away, sent.unknown = reply.Away, reply.Unknown
 	}
 	return sent, nil
 }
@@ -605,13 +643,15 @@ func (s *session) chatSend(ctx context.Context, room string, names []string, mes
 type posted struct {
 	ids      []int64
 	warnings []string
-	absent   []string
+	away     []string
+	unknown  []string
 }
 
 type postReply struct {
 	Event    event    `json:"event"`
 	Warnings []string `json:"warnings"`
-	Absent   []string `json:"absent"`
+	Away     []string `json:"away"`
+	Unknown  []string `json:"unknown"`
 }
 
 func (s *session) post(ctx context.Context, room, content string) (out postReply, err error) {

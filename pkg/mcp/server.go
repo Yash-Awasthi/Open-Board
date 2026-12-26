@@ -491,10 +491,10 @@ func instructions(me string) string {
 		"Shared work: board_status, board_task, and board_lock before editing."
 }
 
-var nameRe = regexp.MustCompile(`[^a-z0-9._-]+`)
+var nameRe = regexp.MustCompile(`[^a-z0-9_-]+`)
 
 // SanitizeName turns a client name such as "Visual Studio Code" or "claude-ai"
-// into a board identity: lowercase letters, digits, dot, dash, underscore.
+// into a board identity: lowercase letters, digits, dash, underscore.
 func SanitizeName(s string) string {
 	s = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(s), "@")))
 	s = nameRe.ReplaceAllString(s, "-")

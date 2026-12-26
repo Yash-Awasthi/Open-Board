@@ -126,7 +126,9 @@ func OpenFile(path string) (*DB, error) {
 		return nil, fmt.Errorf("create database directory: %w", err)
 	}
 
-	dsn := abs + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
+	// Transactions here read, then write. Taking the write lock at the start
+	// makes them wait their turn; upgrading later fails if anyone wrote since.
+	dsn := abs + "?_txlock=immediate&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
 	conn, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite database: %w", err)
@@ -460,13 +462,27 @@ func (d *DB) RecentEvents(thread string, limit int) ([]Event, error) {
 	return events, nil
 }
 
-// SearchEvents finds events whose content or author contains q.
+// likeEscaper makes LIKE treat a value literally; use it with ESCAPE '!'.
+var likeEscaper = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
+
+// mentionPattern matches agent in the stored mention list.
+func mentionPattern(agent string) string {
+	return "%,@" + likeEscaper.Replace(strings.ToLower(strings.TrimPrefix(agent, "@"))) + ",%"
+}
+
+// SearchEvents finds events that contain every word of q in their content,
+// author or thread.
 func (d *DB) SearchEvents(q string, limit int) ([]Event, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	like := "%" + q + "%"
-	rows, err := d.conn.Query(`SELECT `+eventColumns+` FROM events WHERE content LIKE ? OR actor_id LIKE ? OR thread LIKE ? ORDER BY id DESC LIMIT ?`, like, like, like, limit)
+	where, args := "1", []any{}
+	for _, word := range strings.Fields(q) {
+		like := "%" + likeEscaper.Replace(word) + "%"
+		where += ` AND (content LIKE ? ESCAPE '!' OR actor_id LIKE ? ESCAPE '!' OR thread LIKE ? ESCAPE '!')`
+		args = append(args, like, like, like)
+	}
+	rows, err := d.conn.Query(`SELECT `+eventColumns+` FROM events WHERE `+where+` ORDER BY id DESC LIMIT ?`, append(args, limit)...)
 	if err != nil {
 		return nil, err
 	}
@@ -491,11 +507,11 @@ func (d *DB) Mentioned(agent, thread string, afterID int64, limit int) ([]Event,
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	pattern := "%,@" + strings.ToLower(strings.TrimPrefix(agent, "@")) + ",%"
+	pattern := mentionPattern(agent)
 	all := "%,@all,%"
 	rows, err := d.conn.Query(`
 		SELECT `+eventColumns+` FROM events
-		WHERE thread = ? AND id > ? AND (mentions LIKE ? OR mentions LIKE ?)
+		WHERE thread = ? AND id > ? AND (mentions LIKE ? ESCAPE '!' OR mentions LIKE ?)
 		ORDER BY id ASC LIMIT ?
 	`, thread, afterID, pattern, all, limit)
 	if err != nil {
@@ -1104,8 +1120,8 @@ func (d *DB) UnreadMentions(agent, thread string) (int, error) {
 	var n int
 	err = d.conn.QueryRow(`
 		SELECT COUNT(*) FROM events
-		WHERE thread = ? AND id > ? AND (mentions LIKE ? OR mentions LIKE ?)
-	`, thread, cursor, "%,@"+strings.ToLower(strings.TrimPrefix(agent, "@"))+",%", "%,@all,%").Scan(&n)
+		WHERE thread = ? AND id > ? AND (mentions LIKE ? ESCAPE '!' OR mentions LIKE ?)
+	`, thread, cursor, mentionPattern(agent), "%,@all,%").Scan(&n)
 	return n, err
 }
 
@@ -1127,9 +1143,9 @@ func (d *DB) Unread(agent string, direct bool) ([]ThreadUnread, error) {
 		SELECT e.thread, COUNT(*), MAX(e.id) FROM events e INDEXED BY idx_events_mentions
 		LEFT JOIN agent_cursors c ON c.agent_name = ? AND c.thread = e.thread
 		WHERE e.mentions <> '' AND e.id > COALESCE(c.cursor_index, 0) AND lower(e.actor_id) <> lower(?)
-		  AND (e.mentions LIKE ? OR (? AND e.mentions LIKE '%,@all,%' AND (c.agent_name IS NOT NULL OR e.thread = ?)))
+		  AND (e.mentions LIKE ? ESCAPE '!' OR (? AND e.mentions LIKE '%,@all,%' AND (c.agent_name IS NOT NULL OR e.thread = ?)))
 		GROUP BY e.thread ORDER BY MAX(e.id) DESC
-	`, agent, agent, "%,@"+strings.ToLower(strings.TrimPrefix(agent, "@"))+",%", !direct, HomeThread)
+	`, agent, agent, mentionPattern(agent), !direct, HomeThread)
 	if err != nil {
 		return nil, err
 	}

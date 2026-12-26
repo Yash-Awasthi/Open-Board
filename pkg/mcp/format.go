@@ -25,6 +25,15 @@ type agentRow struct {
 	Waiting  bool      `json:"waiting"`
 }
 
+// here reports whether the agent is running, or was seen lately if that is all
+// the board knows.
+func (a agentRow) here(now time.Time) bool {
+	if a.Alive != nil {
+		return *a.Alive
+	}
+	return now.Sub(a.LastSeen) <= recentlyAlive
+}
+
 type taskRow struct {
 	ID         string     `json:"id"`
 	Thread     string     `json:"thread"`
@@ -76,7 +85,7 @@ func formatAgents(agents []agentRow, me string, now time.Time) string {
 			continue
 		}
 		idle := now.Sub(a.LastSeen)
-		if a.Alive != nil && !*a.Alive || a.Alive == nil && idle > recentlyAlive {
+		if !a.here(now) {
 			offline = append(offline, "@"+a.Name)
 			continue
 		}

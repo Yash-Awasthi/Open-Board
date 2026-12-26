@@ -84,29 +84,32 @@ func (s *Server) announce(d *db.DB, channel, text string) {
 	s.notifyPost()
 }
 
-// absent lists the mentioned agents nobody is running, unless this board starts
-// agents on a mention. People come and go unseen, so "human" never counts.
-func (s *Server) absent(d *db.DB, mentions []string) []string {
+// absent lists the mentioned agents nobody is running, and those that never
+// joined, unless this board starts agents on a mention. People come and go
+// unseen, so "human" never counts.
+func (s *Server) absent(d *db.DB, mentions []string) (away, unknown []string) {
 	if len(mentions) == 0 || s.Wake != nil && s.Wake.Enabled() {
-		return nil
+		return nil, nil
 	}
 	list, err := d.ListAgents()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	here := map[string]bool{"all": true, "human": true}
 	for _, a := range list {
-		if a.PID == 0 || agents.Alive(a.PID) {
-			here[strings.ToLower(a.Name)] = true
-		}
+		name := strings.ToLower(a.Name)
+		here[name] = here[name] || a.PID == 0 || agents.Alive(a.PID)
 	}
-	var out []string
 	for _, m := range mentions {
-		if name := strings.TrimPrefix(m, "@"); !here[name] {
-			out = append(out, name)
+		name := strings.TrimPrefix(m, "@")
+		switch alive, known := here[name]; {
+		case !known:
+			unknown = append(unknown, name)
+		case !alive:
+			away = append(away, name)
 		}
 	}
-	return out
+	return away, unknown
 }
 
 // startWaiting marks agent as blocked on its inbox until the returned func runs.

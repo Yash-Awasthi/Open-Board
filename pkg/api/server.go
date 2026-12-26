@@ -741,8 +741,9 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	}
 	s.maybeWake(d, channel, req.Thread, parsed.Mentions, parsed.Raw)
 
+	away, unknown := s.absent(d, parsed.Mentions)
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"event": event, "warnings": warnings, "absent": s.absent(d, parsed.Mentions),
+		"event": event, "warnings": warnings, "away": away, "unknown": unknown,
 	})
 }
 

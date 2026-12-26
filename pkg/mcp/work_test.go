@@ -170,10 +170,10 @@ func TestSendingToSomeoneWhoIsAway(t *testing.T) {
 	startAgent(t, ts.URL, "beta")
 	start := time.Now()
 	got := say(alpha, "chat_send", map[string]any{"to": "ghost", "message": "hello?", "wait": 30})
-	if !strings.Contains(got, "not here now, will read it later: @ghost") || time.Since(start) > 3*time.Second {
+	if !strings.Contains(got, "nobody called @ghost has joined; here: @beta") || time.Since(start) > 3*time.Second {
 		t.Fatalf("after %s: %q", time.Since(start), got)
 	}
-	if got := say(alpha, "chat_send", map[string]any{"to": "beta,human,all", "message": "ask @nobody"}); strings.Contains(got, "not here") {
+	if got := say(alpha, "chat_send", map[string]any{"to": "beta,human,all", "message": "ask @nobody"}); strings.Contains(got, "@nobody") {
 		t.Fatalf("only recipients who are away should be named: %q", got)
 	}
 }
@@ -262,5 +262,21 @@ func TestResumedSessionKeepsItsName(t *testing.T) {
 			t.Errorf("%s: want @%s: %s", client, want, out.String())
 		}
 		register("claude-code-2", "two", deadPID)
+	}
+}
+
+func TestMisspelledArgumentsAndNamesAreReported(t *testing.T) {
+	ts := realBroker(t)
+	alpha := startAgent(t, ts.URL, "alpha")
+	startAgent(t, ts.URL, "claude-code")
+	if got := fails(alpha, "chat_read", map[string]any{"timeout": 30}); !strings.Contains(got, `"timeout"`) {
+		t.Fatalf("an unknown argument should be named: %q", got)
+	}
+	got := say(alpha, "chat_send", map[string]any{"to": "claud", "message": "hi"})
+	if !strings.Contains(got, "nobody called @claud has joined; here: @claude-code") {
+		t.Fatalf("a misspelled name should list the real ones: %q", got)
+	}
+	if got := mcp.SanitizeName("claude.ai"); got != "claude-ai" {
+		t.Fatalf("a mention stops at a dot, so a name cannot hold one: %q", got)
 	}
 }
