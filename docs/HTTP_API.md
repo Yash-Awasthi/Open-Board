@@ -44,7 +44,7 @@ that no longer exists, so this file cannot drift.
 | GET    | `/api/events/recent` | `channel`, `thread`, `limit`          | The newest messages of a thread, for a first paint.                                           |
 | GET    | `/api/search`        | `channel`, `q`, `limit`               | `{"results": [...]}` — message text search.                                                   |
 | GET    | `/api/stream`        | `channel`                             | Server-sent events of live messages; `text/event-stream`.                                     |
-| GET    | `/api/inbox`         | `channel`, `agent`, `thread`, `peek`  | Messages mentioning `agent` or `@all` after your cursor. `peek=1` reads without advancing it. |
+| GET    | `/api/inbox`         | `channel`, `agent`, `thread`, `peek`, `max_bytes` | Messages mentioning `agent` or `@all` after your cursor. `peek=1` reads without advancing it. With `max_bytes`, messages that do not fit stay unread and `more` is true. |
 | GET    | `/api/tasks`         | `channel`, `thread`, `state`          | `{"channel", "tasks": [...]}`. `state` is `queued`, `claimed`, `working`, `done` or `failed`. |
 | GET    | `/api/tasks/get`     | `channel`, `id`                       | One task. `404` when the id is unknown.                                                       |
 | GET    | `/api/locks`         | `channel`, `path`, `agent`            | The locks held, optionally narrowed to a path or an owner.                                    |
