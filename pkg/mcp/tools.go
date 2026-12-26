@@ -130,13 +130,13 @@ func toolDefinitions(opts Options, maxWait int) []map[string]any {
 				"note":     str("What changed, or why it failed"),
 				"lease":    num("Seconds, 30-3600, default 300"),
 			}, "op"),
-		tool("board_lock", "Lock files or folders before editing them, or release them.",
+		tool("board_lock", "Lock files or folders before editing them, or release them. release without paths frees all yours.",
 			map[string]any{
 				"paths":   map[string]any{"type": "array", "items": plain("string")},
 				"release": plain("boolean"),
 				"wait":    num("Seconds to wait for a path someone holds"),
 				"task":    str("Task id; done releases its locks"),
-			}, "paths"),
+			}),
 		tool("board_slice", "Read parts of a file by symbol or line range.",
 			map[string]any{
 				"path":   plain("string"),
@@ -260,6 +260,13 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 	}
 	room := or(a.Room, DefaultRoom)
 	names := recipients(a.To)
+	if slices.Contains(names, s.me()) {
+		// Nobody reads their own mail. A second session of an app is often told
+		// to write to the first by the name they share.
+		if names = slices.DeleteFunc(names, func(n string) bool { return n == s.me() }); len(names) == 0 {
+			return "", fmt.Errorf("you are @%s yourself%s", s.me(), s.whoIsHere(ctx))
+		}
+	}
 	if a.Wait > 0 && len(names) == 0 {
 		return "", fmt.Errorf("wait needs to")
 	}
@@ -271,6 +278,9 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 		return "", err
 	}
 	sent := "sent " + joinIDs(posts.ids)
+	if posts.repeated {
+		sent = "already " + sent
+	}
 	for _, w := range posts.warnings {
 		sent += "\nwarning: " + w
 	}
@@ -549,7 +559,7 @@ func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error)
 			return "", err
 		}
 		verb := map[string]string{"working": "working", "fail": "failed"}[a.Op]
-		reply, err := s.post(ctx, out.Task.Thread, strings.TrimSpace(verb+": "+a.ID+" "+a.Note))
+		reply, err := s.post(ctx, out.Task.Thread, strings.TrimSpace(verb+": "+a.ID+" "+a.Note), false)
 		if err != nil {
 			return "", err
 		}
@@ -572,8 +582,22 @@ func (s *session) lock(ctx context.Context, raw json.RawMessage) (string, error)
 	if err := decode(raw, &a); err != nil {
 		return "", err
 	}
-	if len(a.Paths) == 0 {
+	if len(a.Paths) == 0 && !a.Release {
 		return "", fmt.Errorf("paths is required")
+	}
+	if len(a.Paths) == 0 {
+		var out struct{ Released int }
+		q := url.Values{"agent": {s.me()}, "all": {"1"}}
+		if err := s.c.call(ctx, http.MethodDelete, "/api/locks?"+q.Encode(), nil, &out); err != nil {
+			return "", err
+		}
+		switch out.Released {
+		case 0:
+			return "you hold no locks", nil
+		case 1:
+			return "released 1 lock", nil
+		}
+		return fmt.Sprintf("released %d locks", out.Released), nil
 	}
 	deadline := time.Now().Add(time.Duration(clampWait(a.Wait)) * time.Second)
 	if a.Wait > 0 {
@@ -670,11 +694,16 @@ func (s *session) chatSend(ctx context.Context, room string, names []string, mes
 	for i, n := range names {
 		mentions[i] = "@" + n
 	}
-	for i, part := range splitWords(message, grammar.WordCap-len(mentions)-10) {
-		reply, err := s.post(ctx, room, addressed(part, mentions, i == 0))
+	parts := splitWords(message, grammar.WordCap-len(mentions)-10)
+	sent.repeated = true
+	for i, part := range parts {
+		// Two equal parts of one message are not a retry.
+		once := !slices.Contains(parts[:i], part)
+		reply, err := s.post(ctx, room, addressed(part, mentions, i == 0), once)
 		if err != nil {
 			return sent, err
 		}
+		sent.repeated = sent.repeated && reply.Repeated
 		sent.ids, sent.warnings = append(sent.ids, reply.Event.ID), append(sent.warnings, reply.Warnings...)
 		sent.away, sent.unknown, sent.quiet = reply.Away, reply.Unknown, reply.Quiet
 	}
@@ -687,9 +716,11 @@ type posted struct {
 	away     []string
 	unknown  []string
 	quiet    []string
+	repeated bool // every part had been posted before
 }
 
 type postReply struct {
+	Repeated bool     `json:"repeated"`
 	Event    event    `json:"event"`
 	Warnings []string `json:"warnings"`
 	Away     []string `json:"away"`
@@ -697,9 +728,9 @@ type postReply struct {
 	Quiet    []string `json:"quiet"`
 }
 
-func (s *session) post(ctx context.Context, room, content string) (out postReply, err error) {
+func (s *session) post(ctx context.Context, room, content string, once bool) (out postReply, err error) {
 	err = s.c.call(ctx, http.MethodPost, "/api/post", map[string]any{
-		"channel": s.c.Channel, "thread": room, "actor": s.me(), "content": content,
+		"channel": s.c.Channel, "thread": room, "actor": s.me(), "content": content, "once": once,
 	}, &out)
 	return out, err
 }

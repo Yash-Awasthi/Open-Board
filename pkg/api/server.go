@@ -248,6 +248,8 @@ func writeBoardErr(w http.ResponseWriter, err error) {
 		writeErr(w, be.code, be.msg)
 	case errors.As(err, &held):
 		writeErr(w, http.StatusConflict, held.Error())
+	case errors.Is(err, locks.ErrPattern):
+		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, db.ErrTaskNotFound):
 		writeErr(w, http.StatusNotFound, "task not found")
 	case errors.Is(err, db.ErrTaskTaken):
@@ -592,7 +594,13 @@ type postRequest struct {
 	Thread  string `json:"thread"`
 	Actor   string `json:"actor"`
 	Content string `json:"content"`
+	// Once keeps a retry, made because the first reply was lost, from posting twice.
+	Once bool `json:"once"`
 }
+
+// sendRepeat is how long the same words count as a retry. It outlasts the
+// longest wait, after which a client may have given up on its call.
+const sendRepeat = 5 * time.Minute
 
 func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodPost) {
@@ -638,6 +646,23 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	locker := locks.New(d)
 	verb := parsed.Verb
 	taskID := grammar.TaskRef(parsed.Argument)
+
+	// A verb that changes the board runs again: its effect may have been undone.
+	acts := slices.Contains([]string{"claim", "lock", "unlock", "working", "done", "failed", "review-ok"}, verb)
+	if req.Once && !acts {
+		earlier, err := d.SentAlready(req.Thread, actor, parsed.Raw, time.Now().Add(-sendRepeat))
+		if err != nil {
+			writeBoardErr(w, err)
+			return
+		}
+		if earlier != nil {
+			away, unknown, quiet := s.absent(d, parsed.Mentions)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"event": earlier, "warnings": warnings, "away": away, "unknown": unknown, "quiet": quiet, "repeated": true,
+			})
+			return
+		}
+	}
 
 	switch verb {
 	case "claim":
@@ -1247,6 +1272,19 @@ func (s *Server) handleLocks(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Query().Get("path")
 		agent := r.URL.Query().Get("agent")
 		force := r.URL.Query().Get("force") == "true" || r.URL.Query().Get("force") == "1"
+		if path == "" && agent != "" && r.URL.Query().Get("all") == "1" {
+			n, err := d.ReleaseLocksForAgent(agent)
+			if err != nil {
+				writeBoardErr(w, err)
+				return
+			}
+			if n > 0 {
+				s.Broadcast(envelope{Channel: channel, Type: "system", Message: fmt.Sprintf("released %d lock(s) held by %s", n, agent)})
+				s.notifyPost()
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"released": n})
+			return
+		}
 		if path == "" {
 			writeErr(w, http.StatusBadRequest, "path is required")
 			return

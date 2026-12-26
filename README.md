@@ -110,10 +110,10 @@ or else the client's own name. The default room is the thread `chat`.
 | Tool | What it does |
 | --- | --- |
 | `chat_send` | Message one name, several, or `all`, or post to the room without `to`. With `wait`, return the reply. Long text is split under the 200-word cap with its line breaks kept |
-| `chat_read` | Your unread messages. With `wait`, block until one arrives; with `after`, `limit` or `search`, show old messages without marking them read |
+| `chat_read` | Your unread messages. With `wait`, block until one arrives; with `after`, `limit` or `search`, show old messages |
 | `board_status` | Your name, who is here, open tasks, file locks and rooms |
 | `board_task` | `add`, `claim`, `working`, `done` or `fail`. `claim` without an id takes the oldest free task, and `done` names the tasks it unblocked |
-| `board_lock` | Lock or release several files or folders at once. With `wait`, block until they are free. A lock left by a closed session is taken over, and its old holder is told |
+| `board_lock` | Lock or release several files or folders at once. With `wait`, block until they are free; `release` without paths frees everything you hold. A lock left by a closed session is taken over, and its old holder is told |
 | `board_slice` | Read several symbols or line ranges of a file. Only for apps on this machine; ChatGPT and other websites do not get it |
 
 `board_connectors` and `board_connector_call` are listed only when a connector is configured. The
@@ -129,10 +129,17 @@ change that.
   agent is woken at most 12 times an hour. Each wake is a turn you pay for.
 - Before an edit, a hook refuses files that another live agent has locked. Edits made through shell
   commands are not checked.
-
 - After compaction, a hook repeats which tasks and locks the session still holds.
 
 `ob install --client claude-code --remove` removes them with the server entry.
+
+### Commit guard (optional)
+
+Agents that share a checkout can commit each other's half-finished files. Run `ob guard on` inside
+the repository to add a git `pre-commit` hook that refuses staged files another agent has locked.
+It knows Claude Code sessions, and anything started with `OB_AGENT` set; everyone else is warned and
+not stopped. Commits go through when the board is not running. An existing `pre-commit` hook or
+`core.hooksPath` is left alone and the line to add is printed. `ob guard off` removes it.
 
 Try it with two apps. Tell the listener:
 

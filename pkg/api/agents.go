@@ -157,6 +157,7 @@ func (s *Server) finishTask(d *db.DB, channel, agent, taskID string, p *agents.P
 	if ev, err := d.AppendEvent(channel, t.Thread, agent, "done", content, nil, ""); err == nil {
 		s.Broadcast(envelope{Channel: channel, Type: "message.posted", Event: ev})
 	}
+	s.notifyPost()
 	s.Broadcast(envelope{Channel: channel, Type: "task.updated", Task: t})
 	s.SendSystem(channel, fmt.Sprintf("supervisor: @%s exited 0; %s done", agent, taskID))
 	if released > 0 {
@@ -241,6 +242,7 @@ func (s *Server) handleTaskRequeue(w http.ResponseWriter, r *http.Request) {
 	if ev, err := d.AppendEvent(channel, t.Thread, actor, "stuck", content, nil, ""); err == nil {
 		s.Broadcast(envelope{Channel: channel, Type: "message.posted", Event: ev})
 	}
+	s.notifyPost() // someone may be waiting for one of the locks
 	s.Broadcast(envelope{Channel: channel, Type: "task.updated", Task: t})
 	msg := fmt.Sprintf("human supervisor requeued %s", t.ID)
 	if released > 0 {

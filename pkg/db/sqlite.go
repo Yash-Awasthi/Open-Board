@@ -373,6 +373,29 @@ func (d *DB) AppendEvent(channel, thread, actorID, eventType, content string, me
 	}, nil
 }
 
+// SentAlready finds the same words from actor since a time, unless actor has
+// read something newer from someone else: then the words answer that. It returns
+// nil when there is none.
+func (d *DB) SentAlready(thread, actor, content string, since time.Time) (*Event, error) {
+	cursor, err := d.GetCursor(actor, thread)
+	if err != nil {
+		return nil, err
+	}
+	e, err := scanEvent(d.conn.QueryRow(`
+		SELECT id, channel, thread, actor_id, event_type, content, mentions, slice_ref, created_at FROM events e
+		WHERE thread = ? AND actor_id = ? AND created_at >= ? AND content = ? AND NOT EXISTS (
+			SELECT 1 FROM events o WHERE o.thread = e.thread AND o.id > e.id AND o.id <= ? AND o.actor_id <> e.actor_id)
+		ORDER BY id DESC LIMIT 1
+	`, thread, actor, since.UnixMilli(), content, cursor))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &e, nil
+}
+
 func encodeMentions(mentions []string) string {
 	if len(mentions) == 0 {
 		return ""

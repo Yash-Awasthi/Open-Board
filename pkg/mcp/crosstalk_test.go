@@ -2,6 +2,7 @@ package mcp_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
@@ -19,8 +20,8 @@ func TestLongInboxIsSplitWithoutLosingMail(t *testing.T) {
 	alpha, beta := startAgent(t, ts.URL, "alpha"), startAgent(t, ts.URL, "beta")
 	word := strings.Repeat("x", 100)
 	long := strings.TrimSpace(strings.Repeat(word+" ", 80))
-	for range 3 {
-		say(alpha, "chat_send", map[string]any{"to": "beta", "message": long})
+	for i := range 3 {
+		say(alpha, "chat_send", map[string]any{"to": "beta", "message": fmt.Sprint(i, " ", long)})
 	}
 
 	for i := range 3 {

@@ -104,6 +104,8 @@ func run(argv []string) int {
 		return cmdMCP(g, rest)
 	case "hook":
 		return cmdHook(g)
+	case "guard":
+		return cmdGuard(g, rest)
 	case "install":
 		return cmdInstall(g, rest)
 	case "discover":
@@ -146,6 +148,7 @@ usage:
   ob slice <path> <symbol-or-lines>
   ob sync [channel] [--dir .board] [--dry-run]
   ob install [--client <id>]... [--all] [--list] [--dry-run] [--remove] [--hooks]
+  ob guard on|off                             # in a git repository: check locks on commit
   ob mcp
   ob discover [--manifests <dir>]
   ob launch [--dir .board] <agent-id> [args...]
@@ -996,6 +999,14 @@ func postAs(g global, actor, thread, content string) int {
 
 // ---- locks ----
 
+// absolute resolves a path here: the broker runs in another folder.
+func absolute(path string) string {
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return path
+}
+
 func cmdLock(g global, args []string) int {
 	fs := newFlags("lock")
 	task := fs.String("task", "", "task the lock belongs to")
@@ -1010,7 +1021,7 @@ func cmdLock(g global, args []string) int {
 	c := newAPIClient(g)
 	var out json.RawMessage
 	err := c.do(http.MethodPost, "/api/locks", map[string]any{
-		"channel": g.channel, "path": pos[0], "task": *task, "agent": *as,
+		"channel": g.channel, "path": absolute(pos[0]), "task": *task, "agent": *as,
 	}, &out)
 	if err != nil {
 		return fail(err)
@@ -1039,7 +1050,7 @@ func cmdUnlock(g global, args []string) int {
 	c := newAPIClient(g)
 	var out json.RawMessage
 	err := c.do(http.MethodDelete, fmt.Sprintf("/api/locks?path=%s&agent=%s&force=%t",
-		url.QueryEscape(pos[0]), url.QueryEscape(*as), *force), nil, &out)
+		url.QueryEscape(absolute(pos[0])), url.QueryEscape(*as), *force), nil, &out)
 	if err != nil {
 		return fail(err)
 	}

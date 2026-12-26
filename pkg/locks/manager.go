@@ -3,14 +3,20 @@
 package locks
 
 import (
+	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Yash-Awasthi/open-board/pkg/db"
 )
+
+// ErrPattern reports a path that is a pattern.
+var ErrPattern = errors.New("patterns are not supported")
 
 // Manager acquires and releases path locks.
 type Manager struct {
@@ -28,6 +34,16 @@ func CanonicalPath(path string) (display, key string, err error) {
 		return "", "", fmt.Errorf("resolve path: %w", err)
 	}
 	display = filepath.Clean(abs)
+	// A lock on a folder covers what is in it, so "src/**" means src. Any other
+	// pattern would be kept as a name that matches no file.
+	for base := filepath.Base(display); base == "*" || base == "**"; base = filepath.Base(display) {
+		display = filepath.Dir(display)
+	}
+	if strings.ContainsAny(display, "*?") {
+		if _, err := os.Lstat(display); err != nil {
+			return "", "", fmt.Errorf("%w: %s; lock the folder instead", ErrPattern, filepath.Base(display))
+		}
+	}
 	key = display
 	if runtime.GOOS == "windows" || runtime.GOOS == "darwin" {
 		key = strings.ToLower(key)
@@ -62,6 +78,9 @@ func (e *HeldError) Error() string {
 	}
 	if e.Path != "" && e.Holder.FilePath != e.Path {
 		msg += ", who holds " + e.Holder.FilePath
+	}
+	if age := time.Since(e.Holder.AcquiredAt).Truncate(time.Minute); age > 0 && !e.Holder.AcquiredAt.IsZero() {
+		msg += ", for " + strings.TrimSuffix(age.String(), "0s")
 	}
 	return msg
 }

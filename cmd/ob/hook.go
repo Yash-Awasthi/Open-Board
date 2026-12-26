@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -161,15 +162,17 @@ func lockedByOther(c *apiClient, in hookInput, host int) string {
 	if err != nil || self == nil || self.Name == owner {
 		return ""
 	}
-	for _, a := range all {
-		// A name with a host process that is gone belongs to a closed session,
-		// which will never release its lock.
-		if a.Name == owner && a.HostPID > 0 && !a.Alive {
-			return ""
-		}
+	if closedSession(all, owner) {
+		return ""
 	}
 	return fmt.Sprintf("%s is locked by @%s on Open-Board. Message them with chat_send or work on something else.",
 		filepath.Base(path), owner)
+}
+
+// closedSession reports a name whose host process is gone: it will never release
+// its lock.
+func closedSession(all []hookAgent, name string) bool {
+	return slices.ContainsFunc(all, func(a hookAgent) bool { return a.Name == name && a.HostPID > 0 && !a.Alive })
 }
 
 // waitForMail blocks until someone names this session's agent, and returns what
