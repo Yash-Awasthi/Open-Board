@@ -763,10 +763,13 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		}
 	case "failed":
 		if taskID != "" {
-			if _, err := d.SetTaskState(taskID, actor, db.StateFailed); err != nil {
+			if t, err := d.SetTaskState(taskID, actor, db.StateFailed); err != nil {
 				warnings = append(warnings, friendlyTaskWarning(verb, taskID, err))
 			} else {
 				releaseTaskLocks(d, taskID)
+				if to := "@" + asker(d, t, actor); to != "@" && !slices.Contains(parsed.Mentions, to) {
+					parsed.Mentions = append(parsed.Mentions, to)
+				}
 			}
 		}
 	case "review-ok":

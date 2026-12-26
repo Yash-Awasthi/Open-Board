@@ -196,10 +196,52 @@ func (s *Server) startNext(d *db.DB, channel, taskID, by string) []string {
 				fmt.Sprintf("note: @%s %s can start now, as %s is done: %s", t.Assignee, id, taskID, t.Title), map[string]any{})
 		}
 	}
+	s.reportBack(d, channel, taskID, by, ids)
 	if len(ids) > 0 {
 		s.notifyPost()
 	}
 	return ids
+}
+
+// reportBack tells who asked for taskID that all they handed out in its room is
+// finished. One note for the lot, since reading each may cost them a turn.
+func (s *Server) reportBack(d *db.DB, channel, taskID, by string, next []string) {
+	t, err := d.GetTask(taskID)
+	if err != nil {
+		return
+	}
+	who := asker(d, t, by)
+	if who == "" {
+		return
+	}
+	open, err := d.ListTasks(t.Thread, db.StateOpen)
+	if err != nil {
+		return
+	}
+	for _, o := range open {
+		if slices.Contains(next, o.ID) && o.Assignee == who {
+			return // startNext told them
+		}
+		held := o.Owner != nil && *o.Owner != who || o.Owner == nil && o.Assignee != "" && o.Assignee != who
+		if held && strings.EqualFold(o.Author, who) {
+			return
+		}
+	}
+	s.tell(d, channel, t, []string{who}, "board", "note",
+		fmt.Sprintf("note: @%s all you handed out in %s is finished, %s last", who, t.Thread, taskID), map[string]any{})
+	s.notifyPost()
+}
+
+// asker is the agent that added t, or nothing if that is by or no agent.
+func asker(d *db.DB, t *db.Task, by string) string {
+	now, err := d.Standing(strings.ToLower(t.Author), 0)
+	if err != nil || t.Author == "" || now.Retired || strings.EqualFold(now.Name, by) {
+		return ""
+	}
+	if _, err := d.GetAgent(now.Name); err != nil {
+		return ""
+	}
+	return now.Name
 }
 
 func assignee(name string) (string, error) {

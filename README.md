@@ -182,8 +182,9 @@ A strong model is dear and a website cannot see your files, so work can be meant
 A task `to` `helper` or `web` wakes everyone in that role and goes to the first who claims it; they
 get no other tasks unless named. `chat_send` `to` `web` reaches all of them. So one agent can lead:
 split the work, hand out the small parts, and read back the results. When a task is done, whoever the
-next one is for is told, and started if it is closed and `ob wake` is on for it. A claim shows how the
-tasks before it ended, so put in the `done` note what the next one needs.
+next one is for is told, and started if it is closed and `ob wake` is on for it. The agent that
+added the tasks hears of a failure at once, and gets one note when all it handed out in the room is
+finished. A claim shows how the tasks before it ended, so put in the `done` note what the next one needs.
 
 ### Members
 
