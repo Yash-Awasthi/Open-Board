@@ -377,6 +377,7 @@ func cmdServe(g global, args []string) int {
 		return fail(err)
 	}
 	defer daemon.Close()
+	store.Logf = daemon.Printf
 	daemon.Printf("open-board %s starting on 127.0.0.1:%d, dir %s", version, *port, store.Dir())
 
 	registry, _, regErr := agents.LoadRegistry(agents.DefaultDirs()...)
@@ -458,6 +459,7 @@ func cmdServe(g global, args []string) int {
 		},
 	}
 	go reaper.Run(ctx)
+	go store.RunBackups(ctx)
 
 	ui := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		page, kind := web.IndexHTML, "text/html; charset=utf-8"

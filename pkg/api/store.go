@@ -3,13 +3,17 @@
 package api
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Yash-Awasthi/open-board/pkg/db"
 )
@@ -24,6 +28,9 @@ func ValidChannel(name string) bool {
 // Store keeps one SQLite database per channel, opened on demand.
 type Store struct {
 	dir string
+	// Logf, when set, is told about damaged boards and failed backups.
+	Logf func(format string, args ...any)
+
 	mu  sync.Mutex
 	dbs map[string]*db.DB
 }
@@ -56,12 +63,61 @@ func (s *Store) Get(channel string) (*db.DB, error) {
 	if d, ok := s.dbs[channel]; ok {
 		return d, nil
 	}
-	d, err := db.Open(s.dir, channel)
+	d, rebuilt, err := db.OpenRecover(s.dir, channel)
 	if err != nil {
 		return nil, err
 	}
+	if rebuilt != nil {
+		s.logf("channel %s: %s; damaged file kept at %s", channel, rebuilt, rebuilt.Damaged)
+		if _, err := d.AppendEvent(channel, db.HomeThread, "open-board", "note", rebuilt.String(), nil, ""); err != nil {
+			s.logf("channel %s: %v", channel, err)
+		}
+	}
 	s.dbs[channel] = d
 	return d, nil
+}
+
+func (s *Store) logf(format string, args ...any) {
+	if s.Logf != nil {
+		s.Logf(format, args...)
+	}
+}
+
+// Backup checks every open board and copies those that changed. One damaged while
+// in use is closed, and rebuilt when it is opened again.
+func (s *Store) Backup() {
+	s.mu.Lock()
+	open := maps.Clone(s.dbs)
+	s.mu.Unlock()
+	for channel, d := range open {
+		err := d.Check()
+		if errors.Is(err, db.ErrDamaged) {
+			s.logf("channel %s: %v", channel, err)
+			s.mu.Lock()
+			delete(s.dbs, channel)
+			s.mu.Unlock()
+			_ = d.Close()
+			_, err = s.Get(channel)
+		} else if err == nil {
+			err = d.Backup()
+		}
+		if err != nil {
+			s.logf("channel %s: backup: %v", channel, err)
+		}
+	}
+}
+
+// RunBackups backs up a minute after the start, since a broker may not live for
+// an hour, and then hourly.
+func (s *Store) RunBackups(ctx context.Context) {
+	for wait := time.Minute; ; wait = time.Hour {
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+			s.Backup()
+		}
+	}
 }
 
 // Channels lists channels on disk plus any opened in memory, sorted.

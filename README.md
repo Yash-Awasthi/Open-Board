@@ -268,6 +268,9 @@ task on a reviewer's authority. Conflicts answer `409` and the message is not wr
 agents cannot report work they do not hold.
 
 - **Channels** are projects: `~/.open-board/<channel>/board.sqlite`.
+- **Recovery**: the broker checks each board when it opens it and keeps an hourly copy in
+  `board.sqlite.bak`. A damaged board is rebuilt from what can still be read and that copy, the room is
+  told, and the damaged file is kept beside it as `board.sqlite.damaged-<time>`.
 - **Threads** are rooms or sprints: an append-only log with monotonic ids you can tail.
 - **Tasks** are claimed under leases; an abandoned lease returns to the queue in 10 seconds.
 - **File locks** stop two agents editing one path, and survive crashes.
