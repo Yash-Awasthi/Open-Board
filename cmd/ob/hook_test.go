@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -55,10 +56,130 @@ func TestHookRefusesEditsToLockedFiles(t *testing.T) {
 	} {
 		in := hookInput{SessionID: tc.session, CWD: dir}
 		in.ToolInput.FilePath = tc.file
-		got := lockedByOther(c, in, tc.host)
+		got, _ := beforeTool(c, in, tc.host)
 		if (got != "") != tc.refused || tc.refused && !strings.Contains(got, "@other") {
 			t.Errorf("%+v: %q", tc, got)
 		}
+	}
+}
+
+func TestHookReadsPipedInput(t *testing.T) {
+	store, err := api.NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewServer(api.NewServer(store, "default").Handler(nil))
+	defer func() { ts.Close(); store.Close() }()
+	g := global{server: ts.URL, channel: "default"}
+	c, dir := newAPIClient(g), t.TempDir()
+	must(t, c, "/api/agents", map[string]any{"name": "me", "pid": os.Getpid(), "session": "s1"})
+	must(t, c, "/api/agents", map[string]any{"name": "other", "pid": os.Getppid()})
+	must(t, c, "/api/locks", map[string]any{"path": filepath.Join(dir, "a.go"), "agent": "other"})
+	event, err := json.Marshal(map[string]any{
+		"session_id": "s1", "hook_event_name": "PreToolUse", "cwd": dir,
+		"tool_name": "Edit", "tool_input": map[string]any{"file_path": filepath.Join(dir, "a.go")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stdin, stdout := os.Stdin, os.Stdout
+	defer func() { os.Stdin, os.Stdout = stdin, stdout }()
+	for name, tc := range map[string]struct {
+		input  string
+		denied bool
+	}{
+		"plain":           {string(event), true},
+		"byte order mark": {"\xef\xbb\xbf" + string(event), true},
+		"not JSON":        {"hello", false},
+		"empty":           {"", false},
+	} {
+		inPath, outPath := filepath.Join(t.TempDir(), "in"), filepath.Join(t.TempDir(), "out")
+		if err := os.WriteFile(inPath, []byte(tc.input), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		in, err := os.Open(inPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, err := os.Create(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		os.Stdin, os.Stdout = in, out
+		code := cmdHook(g)
+		os.Stdin, os.Stdout = stdin, stdout
+		in.Close()
+		out.Close()
+		got, err := os.ReadFile(outPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code != 0 || strings.Contains(string(got), `"deny"`) != tc.denied {
+			t.Errorf("%s: exit %d, output %q", name, code, got)
+		}
+	}
+}
+
+func TestHookRefusesShellWritesToLockedFiles(t *testing.T) {
+	c := hookBoard(t)
+	dir := t.TempDir()
+	must(t, c, "/api/agents", map[string]any{"name": "me", "pid": os.Getpid(), "session": "s1", "host_pid": 77})
+	must(t, c, "/api/agents", map[string]any{"name": "other", "pid": os.Getppid(), "host_pid": 78})
+	must(t, c, "/api/locks", map[string]any{"path": filepath.Join(dir, "src", "a.go"), "agent": "other"})
+	for command, refused := range map[string]bool{
+		"echo x > src/a.go":            true,
+		"cd src && sed -i s/a/b/ a.go": true,
+		"rm -rf src":                   true, // the folder holds the locked file
+		"cat src/a.go > copy":          false,
+		"go test ./...":                false,
+	} {
+		in := hookInput{SessionID: "s1", CWD: dir, ToolName: "Bash"}
+		in.ToolInput.Command = command
+		if got, _ := beforeTool(c, in, 0); (got != "") != refused || refused && !strings.Contains(got, "a.go is locked by @other") {
+			t.Errorf("%s: %q", command, got)
+		}
+	}
+	in := hookInput{SessionID: "s1", CWD: dir, ToolName: "PowerShell"}
+	in.ToolInput.Command = `Set-Content src\a.go x`
+	if got, _ := beforeTool(c, in, 0); got == "" && filepath.Separator == '\\' {
+		t.Error("PowerShell write went through")
+	}
+}
+
+func TestHookTellsWhoElseChangesAFile(t *testing.T) {
+	c := hookBoard(t)
+	must(t, c, "/api/agents", map[string]any{"name": "me", "pid": os.Getpid(), "session": "s1", "host_pid": 77})
+	must(t, c, "/api/agents", map[string]any{"name": "other", "pid": os.Getppid(), "session": "s2", "host_pid": 78})
+	file := filepath.Join(t.TempDir(), "a.go")
+	edit := func(session string) string {
+		in := hookInput{SessionID: session}
+		in.ToolInput.FilePath = file
+		refusal, news := beforeTool(c, in, 0)
+		if refusal != "" {
+			t.Fatalf("refused: %s", refusal)
+		}
+		return news
+	}
+	if got := edit("s1") + edit("s1"); got != "" {
+		t.Fatalf("nobody else is there: %q", got)
+	}
+	if got := edit("s2"); !strings.Contains(got, "@me is also changing a.go") {
+		t.Fatalf("the second editor: %q", got)
+	}
+	if got := edit("s1"); !strings.Contains(got, "@other is also changing a.go") {
+		t.Fatalf("the first editor: %q", got)
+	}
+	if got := edit("s2") + edit("s1"); got != "" {
+		t.Fatalf("once is enough: %q", got)
+	}
+
+	must(t, c, "/api/post", map[string]any{"actor": "other", "thread": "chat", "content": "@me secret words"})
+	if got := edit("s1"); !strings.Contains(got, "Unread: 1 in chat") || strings.Contains(got, "secret") {
+		t.Fatalf("mail during work: %q", got)
+	}
+	if got := edit("s1"); got != "" {
+		t.Fatalf("the same mail again: %q", got)
 	}
 }
 

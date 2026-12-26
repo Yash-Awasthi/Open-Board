@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Yash-Awasthi/open-board/pkg/mcp"
+	"github.com/Yash-Awasthi/open-board/pkg/shellwrites"
 )
 
 // wakeExit is the exit code that makes Claude Code wake the session and show it
@@ -24,9 +26,11 @@ type hookInput struct {
 	SessionID string `json:"session_id"`
 	Event     string `json:"hook_event_name"`
 	CWD       string `json:"cwd"`
+	ToolName  string `json:"tool_name"`
 	ToolInput struct {
 		FilePath     string `json:"file_path"`
 		NotebookPath string `json:"notebook_path"`
+		Command      string `json:"command"`
 	} `json:"tool_input"`
 }
 
@@ -37,14 +41,16 @@ type hookAgent struct {
 	HostPID int    `json:"host_pid"`
 }
 
-// cmdHook answers Claude Code hooks. PreToolUse refuses an edit to a file
-// another agent has locked. Stop, run in the background, waits for mail and
-// wakes the idle session. SessionStart, after compaction, repeats what the agent
-// holds. Anything unexpected lets the session carry on.
+// cmdHook answers Claude Code hooks. PreToolUse refuses to change a file another
+// agent has locked, and passes on what a busy session should know. Stop, run in
+// the background, waits for mail and wakes the idle session. SessionStart, after
+// compaction, repeats what the agent holds. Anything unexpected lets the session
+// carry on.
 func cmdHook(g global) int {
 	var in hookInput
 	data, err := io.ReadAll(io.LimitReader(os.Stdin, 16<<20))
-	if err != nil || json.Unmarshal(data, &in) != nil {
+	// Windows PowerShell may put a byte order mark before piped input.
+	if err != nil || json.Unmarshal(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")), &in) != nil {
 		return 0
 	}
 	c := newAPIClient(g)
@@ -54,10 +60,15 @@ func cmdHook(g global) int {
 	switch in.Event {
 	case "PreToolUse":
 		c.http.Timeout = 2 * time.Second
-		if reason := lockedByOther(c, in, os.Getppid()); reason != "" {
-			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"hookSpecificOutput": map[string]any{
-				"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason,
-			}})
+		refusal, news := beforeTool(c, in, os.Getppid())
+		out := map[string]any{"hookEventName": "PreToolUse"}
+		if refusal != "" {
+			out["permissionDecision"], out["permissionDecisionReason"] = "deny", refusal
+		} else if news != "" {
+			out["additionalContext"] = news
+		}
+		if len(out) > 1 {
+			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"hookSpecificOutput": out})
 		}
 	case "SessionStart":
 		c.http.Timeout = 2 * time.Second
@@ -138,35 +149,61 @@ func holdings(c *apiClient, in hookInput, host int) string {
 	return "Open-Board: you are @" + self.Name + "." + text
 }
 
-func lockedByOther(c *apiClient, in hookInput, host int) string {
+// targets lists the files a tool call is about to change.
+func (in hookInput) targets() []string {
+	if in.ToolInput.Command != "" {
+		return shellwrites.Targets(in.ToolInput.Command, in.ToolName == "PowerShell", in.CWD)
+	}
 	path := in.ToolInput.FilePath
 	if path == "" {
 		path = in.ToolInput.NotebookPath
 	}
 	if path == "" {
-		return ""
+		return nil
 	}
-	if !filepath.IsAbs(path) {
-		path = filepath.Join(in.CWD, path)
+	if path = shellwrites.Native(path); !filepath.IsAbs(path) {
+		path = filepath.Join(shellwrites.Native(in.CWD), path)
+	}
+	return []string{path}
+}
+
+// beforeTool returns why a tool call must not run, or else what the session
+// should know: who is changing the same files, and that it has mail.
+func beforeTool(c *apiClient, in hookInput, host int) (refusal, news string) {
+	type touched struct {
+		Path, Agent string
+		Ago         int
 	}
 	var out struct {
-		Locks []struct {
-			Agent string `json:"owner_agent"`
-		} `json:"locks"`
+		Locked  []touched
+		Also    []touched
+		Threads []mcp.Unread
 	}
-	if c.do(http.MethodGet, "/api/locks?path="+url.QueryEscape(path), nil, &out) != nil || len(out.Locks) == 0 {
-		return ""
+	err := c.do(http.MethodPost, "/api/touch", map[string]any{"session": in.SessionID, "host_pid": host, "paths": in.targets()}, &out)
+	if err != nil {
+		return "", ""
 	}
-	owner := out.Locks[0].Agent
-	self, all, err := hookSelf(c, in, host)
-	if err != nil || self == nil || self.Name == owner {
-		return ""
+	var lines []string
+	for _, t := range out.Locked {
+		line := fmt.Sprintf("%s is locked by @%s on Open-Board.", filepath.Base(t.Path), t.Agent)
+		if !slices.Contains(lines, line) {
+			lines = append(lines, line)
+		}
 	}
-	if closedSession(all, owner) {
-		return ""
+	if len(lines) > 0 {
+		if in.ToolInput.Command != "" {
+			lines = append(lines, "This command would change it.")
+		}
+		return strings.Join(lines[:min(len(lines), 6)], " ") + " Message them with chat_send or work on something else.", ""
 	}
-	return fmt.Sprintf("%s is locked by @%s on Open-Board. Message them with chat_send or work on something else.",
-		filepath.Base(path), owner)
+	for _, t := range out.Also[:min(len(out.Also), 5)] {
+		lines = append(lines, fmt.Sprintf("Open-Board: @%s is also changing %s (%s ago). Agree with them who goes first.",
+			t.Agent, filepath.Base(t.Path), shortDuration(time.Duration(t.Ago)*time.Second)))
+	}
+	if len(out.Threads) > 0 {
+		lines = append(lines, "Open-Board. "+mcp.UnreadText(out.Threads))
+	}
+	return "", strings.Join(lines, "\n")
 }
 
 // closedSession reports a name whose host process is gone: it will never release

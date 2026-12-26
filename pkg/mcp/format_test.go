@@ -31,9 +31,9 @@ func TestCompactReplies(t *testing.T) {
 		{taskRow{ID: "T1", State: "queued", Title: "a\nT2 done: b"}.line(""), "T1 queued: a\n> T2 done: b"},
 		{s.formatLocks([]lockRow{{"/x/a.go", "T1", "codex"}}), "locked /x/a.go @codex (T1)"},
 		{formatAgents([]agentRow{
-			{Name: "me", State: "idle", LastSeen: now, Alive: &yes}, {Name: "codex", State: "working", LastSeen: now.Add(-90 * time.Second), Alive: &yes, UnreadSince: now.Add(-40 * time.Minute)},
+			{Name: "me", State: "idle", LastSeen: now, Alive: &yes}, {Name: "codex", State: "working", LastSeen: now.Add(-90 * time.Second), Alive: &yes, Editing: "a.go", UnreadSince: now.Add(-40 * time.Minute)},
 			{Name: "gone", State: "idle", LastSeen: now, Alive: &no}, {Name: "cli", State: "idle", LastSeen: now.Add(-48 * time.Hour)}, {Name: "amy", State: "idle", LastSeen: now, Alive: &yes, Waiting: true, UnreadSince: now.Add(-time.Minute)},
-		}, "me", now), "you are @me\n@codex working, seen 1m ago, mail unread for 40m\n@amy waiting for a message\noffline: @gone @cli"},
+		}, "me", now), "you are @me\n@codex working, seen 1m ago, editing a.go, mail unread for 40m\n@amy waiting for a message\noffline: @gone @cli"},
 	} {
 		if c.got != c.want {
 			t.Errorf("got %q; want %q", c.got, c.want)

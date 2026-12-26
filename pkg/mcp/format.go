@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/Yash-Awasthi/open-board/pkg/locks"
 )
 
 // Tool replies are read by a model and paid for by the token, so they are one
@@ -25,6 +27,7 @@ type agentRow struct {
 	Alive    *bool     `json:"alive,omitempty"`
 	Waiting  bool      `json:"waiting"`
 	Folder   string    `json:"folder"`
+	Editing  string    `json:"editing"`
 
 	UnreadSince time.Time `json:"unread_since"`
 }
@@ -113,6 +116,9 @@ func formatAgents(agents []agentRow, me string, now time.Time) string {
 		if a.Folder != "" {
 			line += ", in " + quote(a.Folder)
 		}
+		if a.Editing != "" {
+			line += ", editing " + quote(a.Editing)
+		}
 		if unread := now.Sub(a.UnreadSince); !a.UnreadSince.IsZero() && unread > staleMail {
 			line += ", mail unread for " + shortAge(unread)
 		}
@@ -153,12 +159,12 @@ func formatTasks(tasks []taskRow, more, closed int, here string) string {
 }
 
 // formatLocks shortens paths under the client's own folder.
-func (s *session) formatLocks(locks []lockRow) string {
-	lines := make([]string, len(locks))
+func (s *session) formatLocks(held []lockRow) string {
+	lines := make([]string, len(held))
 	here := s.absPath(".")
-	for i, l := range locks {
+	for i, l := range held {
 		path := l.Path
-		if rel, err := filepath.Rel(here, path); s.c.PID > 0 && err == nil && filepath.IsLocal(rel) {
+		if rel, err := filepath.Rel(here, path); s.c.PID > 0 && !locks.IsName(path) && err == nil && filepath.IsLocal(rel) {
 			path = rel
 		}
 		lines[i] = "locked " + quote(path) + " @" + l.Agent

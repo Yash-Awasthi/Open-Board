@@ -35,6 +35,9 @@ func (s *Server) claimNext(ctx context.Context, d *db.DB, want nextTask) (*db.Ta
 		}
 		signal := s.postSignal()
 		t, err := tryNext(d, want)
+		if isNoTask(err) && s.requeueAbandoned(d, "", want.agent) {
+			t, err = tryNext(d, want)
+		}
 		remaining := time.Until(deadline)
 		if t != nil || err != nil && !isNoTask(err) || remaining <= 0 {
 			return t, err
@@ -49,6 +52,27 @@ func (s *Server) claimNext(ctx context.Context, d *db.DB, want nextTask) (*db.Ta
 		}
 		timer.Stop()
 	}
+}
+
+// requeueAbandoned puts back the tasks, or only taskID, of others whose session
+// has closed, and reports whether there were any. Someone wants the work now, so
+// it does not wait for the lease to end.
+func (s *Server) requeueAbandoned(d *db.DB, taskID, agent string) bool {
+	held, err := d.ExpiringTasks(time.Now().Add(tasks.MaxLeaseSeconds * 2 * time.Second))
+	if err != nil {
+		return false
+	}
+	any := false
+	for _, t := range held {
+		if t.Owner == nil || *t.Owner == agent || taskID != "" && t.ID != taskID || !s.abandoned(d, *t.Owner) {
+			continue
+		}
+		if _, err := d.ReleaseTask(t.ID, *t.Owner, t.Assignee); err == nil {
+			releaseTaskLocks(d, t.ID)
+			any = true
+		}
+	}
+	return any
 }
 
 func isNoTask(err error) bool {

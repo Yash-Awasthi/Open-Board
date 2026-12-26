@@ -26,9 +26,16 @@ type Manager struct {
 // New returns a manager over a channel's database.
 func New(database *db.DB) *Manager { return &Manager{db: database} }
 
+// IsName reports a lock on something that is no file, such as #deploy or
+// #port-3000. It means the same in every folder.
+func IsName(path string) bool { return len(path) > 1 && path[0] == '#' }
+
 // CanonicalPath returns the absolute display path and the case-folded key
 // used for conflict detection.
 func CanonicalPath(path string) (display, key string, err error) {
+	if IsName(path) {
+		return path, strings.ToLower(path), nil
+	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return "", "", fmt.Errorf("resolve path: %w", err)

@@ -51,6 +51,7 @@ type Server struct {
 	clients map[chan string]struct{}
 	waiting map[string]int // agents blocked on their inbox, by channel/agent
 	now     func() time.Time
+	edits   edits
 
 	postMu sync.Mutex
 	postCh chan struct{} // closed and replaced on every post; wakes inbox long-polls
@@ -149,6 +150,7 @@ func (s *Server) Handler(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/state", s.handleState)
 	mux.HandleFunc("/api/done", s.handleDone)
 	mux.HandleFunc("/api/locks", s.handleLocks)
+	mux.HandleFunc("/api/touch", s.handleTouch)
 	mux.HandleFunc("/api/agents", s.handleAgents)
 	mux.HandleFunc("/api/agents/logs", s.handleAgentLogs)
 	mux.HandleFunc("/api/agents/run", s.handleAgentRun)
@@ -1173,6 +1175,9 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 	var err error
 	if req.TaskID != "" {
 		t, err = d.ClaimTask(req.TaskID, req.Agent, tasks.NormalizeLease(req.Lease))
+		if errors.Is(err, db.ErrTaskTaken) && s.requeueAbandoned(d, req.TaskID, req.Agent) {
+			t, err = d.ClaimTask(req.TaskID, req.Agent, tasks.NormalizeLease(req.Lease))
+		}
 	} else {
 		t, err = s.claimNext(r.Context(), d, nextTask{thread: req.Thread, project: req.Project, agent: req.Agent,
 			lease: tasks.NormalizeLease(req.Lease), wait: time.Duration(min(max(req.Wait, 0), 300)) * time.Second})
@@ -1411,6 +1416,8 @@ type agentView struct {
 	Waiting bool `json:"waiting,omitempty"`
 	// UnreadSince dates the oldest mail a running agent has not read.
 	UnreadSince *time.Time `json:"unread_since,omitempty"`
+	// Editing is the file it changed last, if that was just now.
+	Editing string `json:"editing,omitempty"`
 }
 
 func agentViews(list []db.Agent) []agentView {
@@ -1512,10 +1519,12 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 			views[i].Waiting = s.waiting[channel+"/"+views[i].Name] > 0
 		}
 		s.mu.Unlock()
+		editing := s.edits.latest(channel, time.Now())
 		for i, v := range views {
 			if v.Alive == nil || !*v.Alive {
 				continue
 			}
+			views[i].Editing = editing[v.Name]
 			if since, err := d.UnreadSince(v.Name); err == nil && !since.IsZero() {
 				views[i].UnreadSince = &since
 			}

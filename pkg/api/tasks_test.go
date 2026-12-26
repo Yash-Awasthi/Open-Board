@@ -72,6 +72,32 @@ func TestARunningSessionKeepsItsTask(t *testing.T) {
 	}
 }
 
+func TestTasksOfAClosedSessionAreFreeAtOnce(t *testing.T) {
+	s, d := taskBoard(t)
+	if err := d.UpsertAgent("gone", "", 2147483646, "working"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.BindAgent("gone", "", 7, ""); err != nil {
+		t.Fatal(err)
+	}
+	for id, owner := range map[string]string{"lost": "gone", "held": "cli"} {
+		add(t, d, db.Task{ID: id, Title: id})
+		if _, err := d.ClaimTask(id, owner, 3600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s.requeueAbandoned(d, "held", "me") {
+		t.Fatal("a holder without a known process may be a person")
+	}
+	got, err := s.claimNext(context.Background(), d, nextTask{agent: "me", lease: 300})
+	if err != nil || got.ID != "lost" {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	if got, err := s.claimNext(context.Background(), d, nextTask{agent: "me", lease: 300}); err == nil {
+		t.Fatalf("nothing else is free: %v", got)
+	}
+}
+
 func TestNextTaskStaysInTheProject(t *testing.T) {
 	s, d := taskBoard(t)
 	add(t, d, db.Task{ID: "web", Title: "x", Project: "me/web"})

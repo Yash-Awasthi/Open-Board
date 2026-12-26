@@ -1,0 +1,175 @@
+package api
+
+import (
+	"net/http"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Yash-Awasthi/open-board/pkg/agents"
+	"github.com/Yash-Awasthi/open-board/pkg/db"
+	"github.com/Yash-Awasthi/open-board/pkg/locks"
+)
+
+// editRecent is how long after an edit a file counts as being worked on.
+const editRecent = 15 * time.Minute
+
+// edits remembers who lately changed which file. It lives in memory: after a
+// restart an overlap goes unmentioned until the next edit.
+type edits struct {
+	mu    sync.Mutex
+	files map[string]*fileEdits // by channel/key
+}
+
+type fileEdits struct {
+	path string
+	by   map[string]time.Time
+	told map[[2]string]bool // reader and editor
+}
+
+// record notes that agent changes path, and returns those among running who did
+// lately too and whom agent has not heard about.
+func (e *edits) record(channel, path, key, agent string, running map[string]bool, now time.Time) map[string]time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.files == nil {
+		e.files = map[string]*fileEdits{}
+	}
+	for k, f := range e.files {
+		for name, at := range f.by {
+			if now.Sub(at) > editRecent {
+				delete(f.by, name)
+			}
+		}
+		if len(f.by) == 0 {
+			delete(e.files, k)
+		}
+	}
+	f := e.files[channel+"/"+key]
+	if f == nil {
+		f = &fileEdits{path: path, by: map[string]time.Time{}, told: map[[2]string]bool{}}
+		e.files[channel+"/"+key] = f
+	}
+	f.by[agent] = now
+	news := map[string]time.Time{}
+	for name, at := range f.by {
+		if pair := [2]string{agent, name}; name != agent && running[name] && !f.told[pair] {
+			f.told[pair] = true
+			news[name] = at
+		}
+	}
+	return news
+}
+
+// latest names the file each agent changed last.
+func (e *edits) latest(channel string, now time.Time) map[string]string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	names, when := map[string]string{}, map[string]time.Time{}
+	for k, f := range e.files {
+		if !strings.HasPrefix(k, channel+"/") {
+			continue
+		}
+		for name, at := range f.by {
+			if now.Sub(at) <= editRecent && at.After(when[name]) {
+				names[name], when[name] = filepath.Base(f.path), at
+			}
+		}
+	}
+	return names
+}
+
+type touched struct {
+	Path  string `json:"path"`
+	Agent string `json:"agent"`
+	Ago   int    `json:"ago,omitempty"` // seconds
+}
+
+// handleTouch answers a session that is about to change files: who has locked
+// them, or else who is changing them too, and what mail is new. One request does
+// all this because the session waits for it before every edit.
+func (s *Server) handleTouch(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodPost) {
+		return
+	}
+	channel, d, ok := s.resolve(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Channel string   `json:"channel"`
+		Session string   `json:"session"`
+		HostPID int      `json:"host_pid"`
+		Paths   []string `json:"paths"`
+	}
+	if !decodeBody(w, r, &req) {
+		return
+	}
+	list, err := d.ListAgents()
+	if err != nil {
+		writeBoardErr(w, err)
+		return
+	}
+	running := map[string]bool{}
+	self, bySession := "", false
+	for _, a := range list {
+		if a.PID <= 0 || !agents.Alive(a.PID) {
+			continue
+		}
+		running[a.Name] = true
+		// The session id changes on /clear while the MCP server lives on, so the
+		// shared parent process is the fallback.
+		if req.Session != "" && a.Session == req.Session {
+			self, bySession = a.Name, true
+		} else if !bySession && a.HostPID > 1 && a.HostPID == req.HostPID {
+			self = a.Name
+		}
+	}
+	if self == "" {
+		writeJSON(w, http.StatusOK, map[string]any{})
+		return
+	}
+
+	held, err := d.ListLocks()
+	if err != nil {
+		writeBoardErr(w, err)
+		return
+	}
+	held = slices.DeleteFunc(held, func(l db.FileLock) bool {
+		return l.OwnerAgent == self || !running[l.OwnerAgent] && s.abandoned(d, l.OwnerAgent)
+	})
+	var locked, also []touched
+	type file struct{ path, key string }
+	var files []file
+	for _, p := range req.Paths {
+		path, key, err := locks.CanonicalPath(p)
+		if err != nil {
+			continue
+		}
+		files = append(files, file{path, key})
+		for _, l := range held {
+			if locks.Covers(l.Key, key) || locks.Covers(key, l.Key) {
+				locked = append(locked, touched{Path: l.FilePath, Agent: l.OwnerAgent})
+				break
+			}
+		}
+	}
+	out := map[string]any{"agent": self, "locked": locked}
+	if len(locked) == 0 {
+		now := time.Now()
+		for _, f := range files {
+			for name, at := range s.edits.record(channel, f.path, f.key, self, running, now) {
+				also = append(also, touched{Path: f.path, Agent: name, Ago: int(now.Sub(at).Seconds())})
+			}
+		}
+		out["also"] = also
+	}
+	if threads, err := d.Unread(self, false); err == nil && len(threads) > 0 &&
+		s.notices.tell(channel+"/"+self, threads[0].LastID, time.Now()) {
+		out["threads"] = threads
+	}
+	_ = d.TouchAgent(self, "")
+	writeJSON(w, http.StatusOK, out)
+}

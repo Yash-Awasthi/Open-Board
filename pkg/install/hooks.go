@@ -11,6 +11,60 @@ import (
 // HookClient is the only client whose hooks can wake an idle session.
 const HookClient = "claude-code"
 
+// toolMatcher names the tools that change files.
+const toolMatcher = "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell"
+
+// CheckHooks returns the program the installed hooks run, empty without any, and
+// what is wrong with them.
+func CheckHooks(e Env) (command string, problems []string) {
+	raw, _, err := readFile(filepath.Join(e.Home, ".claude", "settings.json"))
+	if err != nil {
+		return "", []string{err.Error()}
+	}
+	var doc struct {
+		Hooks map[string][]struct {
+			Matcher string `json:"matcher"`
+			Hooks   []any  `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if raw = strings.TrimPrefix(raw, "\ufeff"); strings.TrimSpace(raw) != "" {
+		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+			return "", []string{"cannot parse settings.json: " + err.Error()}
+		}
+	}
+	for _, event := range []string{"PreToolUse", "SessionStart", "Stop"} {
+		found := false
+		for _, group := range doc.Hooks[event] {
+			for _, h := range group.Hooks {
+				if !isOurHook(h) {
+					continue
+				}
+				found = true
+				command = h.(map[string]any)["command"].(string)
+				if event == "PreToolUse" && group.Matcher != toolMatcher {
+					problems = append(problems, "PreToolUse covers only "+group.Matcher)
+				}
+			}
+		}
+		if !found {
+			problems = append(problems, event+" is missing")
+		}
+	}
+	if command == "" {
+		return "", nil
+	}
+	if _, err := os.Stat(command); err != nil {
+		problems = append(problems, command+" does not exist")
+	}
+	return command, problems
+}
+
+// Registered reports whether the client's config names the server.
+func (c Client) Registered(e Env, name string) bool {
+	raw, _, err := readFile(c.Path(e))
+	return err == nil && strings.Contains(raw, name)
+}
+
 // ApplyHooks adds the Open-Board hooks to Claude Code's user settings, or
 // removes them. Hooks that are not ours are left as they are.
 func ApplyHooks(e Env, command string, args []string, remove, dryRun bool) Result {
@@ -33,7 +87,7 @@ func ApplyHooks(e Env, command string, args []string, remove, dryRun bool) Resul
 		"Stop": map[string]any{"hooks": []any{hook(map[string]any{"asyncRewake": true, "timeout": 43200})}},
 		// Compaction can drop what the agent had claimed from its memory.
 		"SessionStart": map[string]any{"matcher": "compact", "hooks": []any{hook(map[string]any{"timeout": 5})}},
-		"PreToolUse": map[string]any{"matcher": "Edit|Write|MultiEdit|NotebookEdit",
+		"PreToolUse": map[string]any{"matcher": toolMatcher,
 			"hooks": []any{hook(map[string]any{"timeout": 5})}},
 	}
 	shown := map[string]any{}

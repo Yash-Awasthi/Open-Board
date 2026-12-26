@@ -68,3 +68,16 @@ func TestCanonicalPathNeedsAPath(t *testing.T) {
 		t.Fatalf("an empty path resolves to the working directory: %v", err)
 	}
 }
+
+func TestNamedLockIsNoFile(t *testing.T) {
+	display, key, err := locks.CanonicalPath("#Deploy")
+	if err != nil || display != "#Deploy" || key != "#deploy" {
+		t.Fatalf("%q %q %v", display, key, err)
+	}
+	if locks.Covers(key, "#deploy-docs") || !locks.Covers(key, "#deploy") {
+		t.Fatal("a name covers only itself")
+	}
+	if locks.IsName("#") || locks.IsName("a#b") {
+		t.Fatal("not names")
+	}
+}

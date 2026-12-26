@@ -29,8 +29,10 @@ import (
 	"github.com/Yash-Awasthi/open-board/pkg/db"
 	"github.com/Yash-Awasthi/open-board/pkg/grammar"
 	"github.com/Yash-Awasthi/open-board/pkg/install"
+	"github.com/Yash-Awasthi/open-board/pkg/locks"
 	"github.com/Yash-Awasthi/open-board/pkg/logfile"
 	"github.com/Yash-Awasthi/open-board/pkg/mcp"
+	"github.com/Yash-Awasthi/open-board/pkg/shellwrites"
 	"github.com/Yash-Awasthi/open-board/pkg/slice"
 	"github.com/Yash-Awasthi/open-board/pkg/tasks"
 	"github.com/Yash-Awasthi/open-board/pkg/wake"
@@ -109,6 +111,8 @@ func run(argv []string) int {
 		return cmdGuard(g, rest)
 	case "install":
 		return cmdInstall(g, rest)
+	case "doctor":
+		return cmdDoctor(g, rest)
 	case "discover":
 		return cmdDiscover(g, rest)
 	case "launch":
@@ -144,7 +148,7 @@ usage:
   ob done <task-id> --as <agent> [summary...] [--force]
   ob fail <task-id> --as <agent> <reason...>
   ob release <task-id> --as <agent> [--to <agent>] [note...]
-  ob lock <path> [--task <id>] --as <agent>
+  ob lock <path>|#<name> [--task <id>] --as <agent>
   ob unlock <path> [--force] [--as <agent>]
   ob locks
   ob inbox --agent <agent> --thread <thread> [--peek] [--wait 30s]
@@ -153,6 +157,7 @@ usage:
   ob install [--client <id>]... [--all] [--list] [--dry-run] [--remove] [--hooks]
   ob guard on|off                             # in a git repository: check locks on commit
   ob mcp
+  ob doctor                                   # check the setup and say what to fix
   ob discover [--manifests <dir>]
   ob launch [--dir .board] <agent-id> [args...]
   ob connector list|add|remove|tools|call|presets
@@ -1010,7 +1015,10 @@ func postAs(g global, actor, thread, content string) int {
 
 // absolute resolves a path here: the broker runs in another folder.
 func absolute(path string) string {
-	if abs, err := filepath.Abs(path); err == nil {
+	if locks.IsName(path) {
+		return path
+	}
+	if abs, err := filepath.Abs(shellwrites.Native(path)); err == nil {
 		return abs
 	}
 	return path

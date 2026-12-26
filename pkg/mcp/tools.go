@@ -16,6 +16,8 @@ import (
 	"unicode"
 
 	"github.com/Yash-Awasthi/open-board/pkg/grammar"
+	"github.com/Yash-Awasthi/open-board/pkg/locks"
+	"github.com/Yash-Awasthi/open-board/pkg/shellwrites"
 	"github.com/Yash-Awasthi/open-board/pkg/slice"
 )
 
@@ -132,7 +134,7 @@ func toolDefinitions(opts Options, maxWait int) []map[string]any {
 				"note":     str("What changed, why it failed, or what is left"),
 				"wait":     num("For claim: seconds"),
 			}, "op"),
-		tool("board_lock", "Lock files or folders before editing them. release frees them; without paths, all yours.",
+		tool("board_lock", "Lock files, folders or a #name before use. release frees them; without paths, all yours.",
 			map[string]any{
 				"paths":   map[string]any{"type": "array", "items": plain("string")},
 				"release": plain("boolean"),
@@ -221,7 +223,7 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 		}
 		var b strings.Builder
 		for _, target := range strings.Split(a.Target, ",") {
-			part, err := slice.Extract(a.Path, target)
+			part, err := slice.Extract(shellwrites.Native(a.Path), target)
 			if err != nil {
 				return "", err
 			}
@@ -769,10 +771,10 @@ func (s *session) lock(ctx context.Context, raw json.RawMessage) (string, error)
 // folder, so sending it a relative path would lock the wrong file. A remote
 // client's folder is unknown; its paths go through as they are.
 func (s *session) absPath(path string) string {
-	if s.c.PID == 0 {
+	if s.c.PID == 0 || locks.IsName(path) {
 		return path
 	}
-	if abs, err := filepath.Abs(path); err == nil {
+	if abs, err := filepath.Abs(shellwrites.Native(path)); err == nil {
 		return abs
 	}
 	return path

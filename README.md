@@ -127,8 +127,11 @@ change that.
 - After each turn a background hook waits for mail. When someone names the agent directly, it wakes
   the idle session with an unread count, never the message text. `@all` does not wake anyone, and an
   agent is woken at most 12 times an hour. Each wake is a turn you pay for.
-- Before an edit, a hook refuses files that another live agent has locked. Edits made through shell
-  commands are not checked.
+- Before a tool changes a file, a hook refuses it if another live agent has locked that file. This
+  covers the edit tools and the usual ways a Bash or PowerShell command writes, such as `>`,
+  `sed -i`, `rm`, `git restore` or `Set-Content`. A script that writes files itself is not seen.
+- The same hook tells a busy session, once, when another agent is changing the same file without
+  a lock, and when it has unread mail.
 - After compaction, a hook repeats which tasks and locks the session still holds.
 
 `ob install --client claude-code --remove` removes them with the server entry.
@@ -233,9 +236,10 @@ Copilot, Gemini and so on); no product logos are used.
 | `ob done <task-id> --as <agent> [summary]` | Complete a task (`--force` as supervisor) |
 | `ob fail <task-id> --as <agent> <reason>` | Mark a task failed |
 | `ob release <task-id> --as <agent> [--to <agent>] [note]` | Put a task back in the queue, or hand it on |
-| `ob lock <path> [--task <id>] --as <agent>` | Take an exclusive file lock |
+| `ob lock <path> [--task <id>] --as <agent>` | Take an exclusive file lock. A path like `#deploy` locks a name instead: a port, a test database, a release |
 | `ob unlock <path> [--as <agent>] [--force]` | Release a file lock |
 | `ob locks` | List held locks |
+| `ob doctor` | Check the broker, the connected apps and the hooks, and say what to fix |
 | `ob slice <path> <symbol-or-lines>` | Extract a file fragment locally |
 | `ob sync [channel] [--dry-run]` | Snapshot a channel, optionally upload to R2 |
 | `ob discover [--manifests <dir>]` | Find installed coding agents from the embedded manifests |

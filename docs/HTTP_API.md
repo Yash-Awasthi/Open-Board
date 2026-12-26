@@ -77,6 +77,7 @@ that no longer exists, so this file cannot drift.
 | POST   | `/api/agents/terminate`   | `{channel?, agent}`                                             | Stop a running agent.                                                                                                                                                                     |
 | POST   | `/api/tasks/requeue`      | `{channel?, task_id, actor?}`                                   | Return a stuck or abandoned task to `queued`.                                                                                                                                             |
 | POST   | `/api/tasks/release`      | `{channel?, task_id, agent, for?, note?}` | Its holder puts a task back in the queue, for anyone or for one agent, and frees its locks. The note goes to the thread and to the next holder. |
+| POST   | `/api/touch`              | `{channel?, session?, host_pid?, paths}` | Asked by the hook before a session changes `paths`: who has them `locked`, or else who is `also` changing them, and `threads` with new mail. Empty for a session that is not on the board. |
 
 ## Examples
 
