@@ -107,6 +107,13 @@ and `git show 3c2f5a4` have the code.
 65. Notes tied to one file, shown to whoever edits it.
 66. Recording branch and commit when a task is finished.
 
+## khan-umirzakoff/agent-crosstalk
+
+67. A window that lists and shows the sessions of every app.
+68. Finding and continuing old sessions of each app.
+69. Starting a new session in an app with a first message. `ob launch` covers part of this.
+70. Waking sessions of Antigravity and Hermes.
+
 ## Not listed
 
 `mcp_agent_mail`, `mcp_agent_mail_rust` and `agentchat` were reviewed before this list was kept.

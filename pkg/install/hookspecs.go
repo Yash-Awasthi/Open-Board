@@ -1,6 +1,8 @@
 package install
 
 import (
+	_ "embed"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -81,6 +83,11 @@ func guardedPowerShell(program string, words []string) string {
 	return fmt.Sprintf("if (Test-Path -LiteralPath %s) { $input | & %s %s; exit $LASTEXITCODE }",
 		quoted(program), quoted(program), strings.Join(words, " "))
 }
+
+// openCodePlugin works in OpenCode 2 and, from 1.18.29, in OpenCode 1.
+//
+//go:embed opencode.js
+var openCodePlugin string
 
 var hookSpecs = map[string]hookSpec{
 	"claude-code": {
@@ -175,6 +182,15 @@ var hookSpecs = map[string]hookSpec{
 				"agentStop":    run("Stop", ""),
 				"notification": run("Notification", "permission_prompt"),
 			}})
+		},
+	},
+	"opencode": {
+		name: "OpenCode plugin", path: homePath(".config", "opencode", "plugins", "open-board.js"),
+		note: "restart OpenCode to load it",
+		file: func(_ Env, program string, args []string) string {
+			list, _ := json.Marshal(append([]string{}, args...))
+			name, _ := json.Marshal(program)
+			return strings.NewReplacer("%PATH%", program, "%PROGRAM%", string(name), "%ARGS%", string(list)).Replace(openCodePlugin)
 		},
 	},
 	"kiro": {

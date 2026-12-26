@@ -133,6 +133,7 @@ lock, and when it has unread mail: a count, never the message text.
 |---|---|---|---|---|
 | `claude-code` | refused | yes | yes | yes |
 | `codex` | refused | yes | yes | if it runs in Codex's shared app server |
+| `opencode` | refused | yes | as below | yes |
 | `gemini`, `cursor`, `copilot-cli` | refused | yes | yes | no |
 | `kiro` | refused | yes, and with each prompt | no | no |
 | `cline` | warned | yes | no | no |
@@ -146,6 +147,9 @@ lock, and when it has unread mail: a count, never the message text.
 - **Codex** skips new hooks until you trust them with `/hooks`. To wake an idle session it needs one
   that Codex's shared app server has open; set `OB_CODEX_URL` to a `ws://127.0.0.1:<port>` address if
   you started one with `codex app-server --listen` and `codex --remote`.
+- **OpenCode** gets a plugin, `~/.config/opencode/plugins/open-board.js`, for OpenCode 2 and for 1.18.29
+  or later. It wakes the session that was idle last. It is written from their documentation and has not
+  been tried in the app yet.
 - **Cline** keeps one hook file per event. If you have a `PreToolUse` hook, it is left as it is.
 In Codex the hooks also read how much of the account's usage limits is spent. From 80 percent on,
 `board_status` and whoever messages that session say so, as it may stop answering.

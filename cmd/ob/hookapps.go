@@ -58,6 +58,12 @@ var hookApps = map[string]hookApp{
 		goOn:   func(text string) any { return map[string]any{"decision": "block", "reason": text} },
 		idle:   map[string]any{},
 	},
+	"opencode": { // a plugin of ours asks, and does what the answer says
+		refuse:    func(reason string) (any, int) { return map[string]any{"refuse": reason}, 0 },
+		inform:    func(text string) any { return map[string]any{"news": text} },
+		idle:      map[string]any{},
+		elsewhere: true,
+	},
 	"kiro": { // plain text: stdout is context, and stderr with a failure is the reason
 		refuse: func(reason string) (any, int) { return reason, 2 },
 		inform: func(text string) any { return text },
@@ -138,9 +144,9 @@ func (a appInput) common() hookInput {
 			}
 			return ""
 		}
-		in.ToolInput.Command = get("command", "input", "patch")
+		in.ToolInput.Command = get("command", "input", "patch", "patchText")
 		in.ToolInput.FilePath = get("file_path", "path", "filePath", "target_file", "absolute_path")
-		if dir := get("working_directory", "dir_path", "cwd"); dir != "" {
+		if dir := get("working_directory", "dir_path", "cwd", "workdir"); dir != "" {
 			if dir = shellwrites.Native(dir); !filepath.IsAbs(dir) {
 				dir = filepath.Join(shellwrites.Native(in.CWD), dir)
 			}
@@ -191,6 +197,11 @@ func cmdAppHook(g global, name, event string) int {
 	case "PostToolUse", "UserPromptSubmit":
 		if _, news := beforeTool(c, in, hosts...); news != "" {
 			out = app.inform(news)
+		}
+	case "Wait": // until there is mail, for an app that can then wake the session
+		c.http.Timeout = 5 * time.Minute
+		if text := waitForMail(c, in, hosts...); text != "" {
+			out = map[string]any{"mail": text}
 		}
 	case "Notification":
 		setAsking(c, in, true, hosts...)
