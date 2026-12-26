@@ -17,7 +17,7 @@ import (
 var ErrDamaged = errors.New("the board file is damaged")
 
 const (
-	schemaVersion = 10
+	schemaVersion = 11
 	// salvageStep is how many rows are read at a time, and how many ids are tried
 	// one by one where that fails.
 	salvageStep = 500
@@ -25,7 +25,7 @@ const (
 	salvageGiveUp = 100
 )
 
-var tables = []string{"events", "tasks", "file_locks", "agent_cursors", "agents", "settings", "aliases", "invites", "goals", "gates", "memories"}
+var tables = []string{"events", "tasks", "file_locks", "agent_cursors", "agents", "settings", "aliases", "invites", "goals", "gates", "memories", "bases", "task_log"}
 
 // Recovery tells what became of a damaged board.
 type Recovery struct {
@@ -196,6 +196,11 @@ func rebuild(path, rebuilt string) (*Recovery, error) {
 		return nil, err
 	}
 
+	// The history is copied too; copying the tasks must not write it anew.
+	if _, err := fresh.Exec(`DROP TRIGGER task_added; DROP TRIGGER task_changed`); err != nil {
+		return nil, err
+	}
+
 	backup := usableBackup(path)
 	if backup != nil {
 		defer backup.Close()
@@ -217,6 +222,10 @@ func rebuild(path, rebuilt string) (*Recovery, error) {
 		if table == "events" {
 			rec.FromBackup = n
 		}
+	}
+
+	if _, err := fresh.Exec(historyTriggers); err != nil {
+		return nil, err
 	}
 
 	// New ids must be higher than any an agent has read, or its read position

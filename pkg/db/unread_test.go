@@ -17,7 +17,7 @@ func TestMigrateV2(t *testing.T) {
 	if err := d.UpsertAgent("amy", "chat", 1, "idle"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.conn.Exec(`
+	if _, err := d.conn.Exec(`DROP TRIGGER task_added; DROP TRIGGER task_changed; ALTER TABLE tasks DROP COLUMN link;
 		DROP INDEX idx_events_mentions;
 		ALTER TABLE agents DROP COLUMN session;
 		ALTER TABLE agents DROP COLUMN host_pid;
@@ -56,7 +56,8 @@ func TestMigrateV3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.conn.Exec(`ALTER TABLE agents DROP COLUMN folder;
+	if _, err := d.conn.Exec(`DROP TRIGGER task_added; DROP TRIGGER task_changed; ALTER TABLE tasks DROP COLUMN link;
+		ALTER TABLE agents DROP COLUMN folder;
 		ALTER TABLE tasks DROP COLUMN priority;
 		ALTER TABLE tasks DROP COLUMN assignee;
 		ALTER TABLE tasks DROP COLUMN project;
@@ -87,7 +88,7 @@ func TestMigrateV4(t *testing.T) {
 	if _, err := d.CreateTask("T1", "c", "s", "parse", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.conn.Exec(`
+	if _, err := d.conn.Exec(`DROP TRIGGER task_added; DROP TRIGGER task_changed; ALTER TABLE tasks DROP COLUMN link;
 		ALTER TABLE tasks DROP COLUMN priority;
 		ALTER TABLE tasks DROP COLUMN assignee;
 		ALTER TABLE tasks DROP COLUMN project;
@@ -118,7 +119,8 @@ func TestMigrateV5(t *testing.T) {
 	if _, err := d.AddTask(Task{ID: "T1", Channel: "c", Thread: "s", Title: "parse", Priority: 0, Assignee: "amy"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.conn.Exec(`ALTER TABLE tasks DROP COLUMN author; ALTER TABLE tasks DROP COLUMN due; ALTER TABLE tasks DROP COLUMN due_at; ALTER TABLE tasks DROP COLUMN late; ALTER TABLE tasks DROP COLUMN offered;
+	if _, err := d.conn.Exec(`DROP TRIGGER task_added; DROP TRIGGER task_changed; ALTER TABLE tasks DROP COLUMN link;
+		ALTER TABLE tasks DROP COLUMN author; ALTER TABLE tasks DROP COLUMN due; ALTER TABLE tasks DROP COLUMN due_at; ALTER TABLE tasks DROP COLUMN late; ALTER TABLE tasks DROP COLUMN offered;
 		ALTER TABLE tasks DROP COLUMN version;
 		ALTER TABLE tasks DROP COLUMN lost; DROP TABLE settings; ALTER TABLE agents DROP COLUMN role; ALTER TABLE agents DROP COLUMN retired; ALTER TABLE agents DROP COLUMN ousted; PRAGMA user_version = 5;`); err != nil {
 		t.Fatal(err)
@@ -146,7 +148,8 @@ func TestMigrateV6(t *testing.T) {
 	if _, err := d.CreateTask("T1", "c", "s", "parse", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.conn.Exec(`ALTER TABLE tasks DROP COLUMN author; ALTER TABLE tasks DROP COLUMN due; ALTER TABLE tasks DROP COLUMN due_at; ALTER TABLE tasks DROP COLUMN late; ALTER TABLE tasks DROP COLUMN offered; ALTER TABLE tasks DROP COLUMN version; ALTER TABLE agents DROP COLUMN role; ALTER TABLE agents DROP COLUMN retired; ALTER TABLE agents DROP COLUMN ousted; PRAGMA user_version = 6;`); err != nil {
+	if _, err := d.conn.Exec(`DROP TRIGGER task_added; DROP TRIGGER task_changed; ALTER TABLE tasks DROP COLUMN link;
+		ALTER TABLE tasks DROP COLUMN author; ALTER TABLE tasks DROP COLUMN due; ALTER TABLE tasks DROP COLUMN due_at; ALTER TABLE tasks DROP COLUMN late; ALTER TABLE tasks DROP COLUMN offered; ALTER TABLE tasks DROP COLUMN version; ALTER TABLE agents DROP COLUMN role; ALTER TABLE agents DROP COLUMN retired; ALTER TABLE agents DROP COLUMN ousted; PRAGMA user_version = 6;`); err != nil {
 		t.Fatal(err)
 	}
 	d.Close()
@@ -209,7 +212,8 @@ func TestMigrateV7(t *testing.T) {
 	if _, err := d.CreateTask("T1", "default", "s", "old", "", "", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.conn.Exec(`ALTER TABLE tasks DROP COLUMN author; ALTER TABLE tasks DROP COLUMN due;
+	if _, err := d.conn.Exec(`DROP TRIGGER task_added; DROP TRIGGER task_changed; ALTER TABLE tasks DROP COLUMN link;
+		ALTER TABLE tasks DROP COLUMN author; ALTER TABLE tasks DROP COLUMN due;
 		ALTER TABLE tasks DROP COLUMN due_at; ALTER TABLE tasks DROP COLUMN late; ALTER TABLE agents DROP COLUMN role; ALTER TABLE agents DROP COLUMN retired; ALTER TABLE agents DROP COLUMN ousted; PRAGMA user_version = 7;`); err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +278,8 @@ func TestMigrateV8(t *testing.T) {
 	if err := d.UpsertAgent("amy", "", 0, "idle"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.conn.Exec(`ALTER TABLE agents DROP COLUMN role; ALTER TABLE agents DROP COLUMN retired; ALTER TABLE agents DROP COLUMN ousted;
+	if _, err := d.conn.Exec(`DROP TRIGGER task_added; DROP TRIGGER task_changed; ALTER TABLE tasks DROP COLUMN link;
+		ALTER TABLE agents DROP COLUMN role; ALTER TABLE agents DROP COLUMN retired; ALTER TABLE agents DROP COLUMN ousted;
 		DROP TABLE aliases; DROP TABLE invites; DROP TABLE goals; PRAGMA user_version = 8;`); err != nil {
 		t.Fatal(err)
 	}

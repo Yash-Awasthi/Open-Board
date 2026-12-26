@@ -182,6 +182,40 @@ stands for the number, as in `make -j{cores}`. The exit code is the command's ow
 `--wait` ran out. Without a broker the command runs at once. With hooks installed, a session that
 starts a build while others are open is told about this once.
 
+### History, branches and other machines
+
+`ob history s.T1` lists every change to a task. `ob branch create plan` copies the channel, without
+its locks and claims, to plan or try something in with `--channel plan`; `ob branch diff plan` and
+`ob branch merge plan` bring it back.
+
+`ob share` merges the tasks and notes of the repository you are in with those of other machines. They
+meet in the ref `refs/open-board/<channel>` of the git remote, so whoever can read the repository can
+read them; the first time needs `--create`, and `--dry-run` shows what would go out. Other projects on
+the board stay private, as do locks and who holds what. `--messages` adds the latest 500 messages of
+rooms that have only tasks of this repository. Each share that changes something is a commit:
+`git fetch origin refs/open-board/default`, then `git log -p FETCH_HEAD`.
+
+Changes to different fields are combined. When both sides changed the same field, the later change to
+the task wins and the other value is printed. For notes, yours stays. When two machines gave the same
+id to different tasks, the one that is not shared yet gets a new one, and its holder is told.
+
+### Issues in a tracker
+
+`ob issues pull github --room sprint-7` turns open issues into tasks and keeps them up to date; it also
+reads GitLab, Jira, Linear, Azure DevOps and Notion. `ob issues push github s.T4 --yes` makes an issue
+of a task and closes the issues whose tasks are done; without `--yes` it only shows this. Tokens come
+from the environment and `ob issues` lists their names. What an issue says reaches agents marked as a
+description, not instructions, since anyone may have written it.
+
+### Worktrees and pull requests
+
+`ob worktree add fix` makes a second folder of the repository beside it, on the branch `fix`.
+`ob worktree remove fix` refuses while something in it would be lost or an agent works there.
+
+`ob preflight` looks for what would hold up a pull request: uncommitted files, conflicts with the main
+branch, conflict markers, keys, leftovers, files others have locked, tasks you still hold and open
+pull requests on the same files. `ob preflight -- go test ./...` then runs the tests as well.
+
 ### Commit guard (optional)
 
 Agents that share a checkout can commit each other's half-finished files. Run `ob guard on` inside
@@ -290,6 +324,12 @@ Copilot, Gemini and so on); no product logos are used.
 | `ob retire <agent> [reason]` / `ob restore <agent>` | Take a member off the board, its tasks back to the queue, or bring it back |
 | `ob invite <name> [--lead] [--room <room>] [--replace] [what to do]` | Print a join code that gives a chat that name. `--replace` takes it from a running session |
 | `ob notes` | List what sessions in this repository start with |
+| `ob history <task-id>` | Every change to a task |
+| `ob branch [list \| create <name> \| diff <name> \| merge <name> \| delete <name>]` | Copy the channel to plan in, and merge it back |
+| `ob share [--remote origin] [--messages] [--create] [--dry-run]` | Merge this repository's tasks and notes with other machines through its git remote |
+| `ob issues pull\|push <tracker>` | Exchange tasks with GitHub, GitLab, Jira, Linear, Azure DevOps or Notion |
+| `ob worktree add <name> \| list \| remove <name>` | Second folders of the repository, removed only when nothing is lost |
+| `ob preflight [--base <branch>] [--offline] [-- <command>]` | What would hold up a pull request |
 | `ob slack check` | Try out [approvals in Slack](docs/SLACK.md) |
 | `ob pause` / `ob resume` | Stop or go on handing out tasks. Work in progress continues |
 | `ob lock <path> [--task <id>] --as <agent>` | Take an exclusive file lock. A path like `#deploy` locks a name instead: a port, a test database, a release |

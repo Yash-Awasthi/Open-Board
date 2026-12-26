@@ -79,6 +79,8 @@ type Task struct {
 	// Due is how many minutes the work may take once claimed, and DueAt when that ends.
 	Due   int        `json:"due,omitempty"`
 	DueAt *time.Time `json:"due_at,omitempty"`
+	// Link is the issue in a tracker that it stands for.
+	Link string `json:"link,omitempty"`
 	// WaitingOn lists the unfinished tasks a queued one depends on; see FillWaiting.
 	WaitingOn []string `json:"waiting_on,omitempty"`
 }
@@ -266,6 +268,11 @@ func (d *DB) migrate() error {
 			ALTER TABLE agents ADD COLUMN role TEXT NOT NULL DEFAULT '';
 			ALTER TABLE agents ADD COLUMN retired INTEGER NOT NULL DEFAULT 0;
 			ALTER TABLE agents ADD COLUMN ousted INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return err
+		}
+	}
+	if version >= 2 && version < 11 && d.tableExists("tasks") {
+		if _, err := tx.Exec(`ALTER TABLE tasks ADD COLUMN link TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
 	}
@@ -711,9 +718,9 @@ func (d *DB) CreateTask(id, channel, thread, title, contract, caps, dependsOn st
 func (d *DB) AddTask(t Task) (*Task, error) {
 	now := nowMS()
 	res, err := d.conn.Exec(`
-		INSERT OR IGNORE INTO tasks (id, channel, thread, title, contract_interface, required_caps, depends_on, state, created_at, updated_at, priority, assignee, project, author, due)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?)
-	`, t.ID, t.Channel, t.Thread, t.Title, t.ContractInterface, t.RequiredCaps, t.DependsOn, now, now, t.Priority, t.Assignee, t.Project, t.Author, t.Due)
+		INSERT OR IGNORE INTO tasks (id, channel, thread, title, contract_interface, required_caps, depends_on, state, created_at, updated_at, priority, assignee, project, author, due, link)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?)
+	`, t.ID, t.Channel, t.Thread, t.Title, t.ContractInterface, t.RequiredCaps, t.DependsOn, now, now, t.Priority, t.Assignee, t.Project, t.Author, t.Due, t.Link)
 	if err != nil {
 		return nil, err
 	}
@@ -744,7 +751,7 @@ func (d *DB) UpsertTask(id, channel, thread, title, contract, caps, dependsOn st
 	return d.GetTask(id)
 }
 
-const taskColumns = `id, channel, thread, title, contract_interface, required_caps, depends_on, state, owner, lease_until, created_at, updated_at, priority, assignee, project, offered, version, author, due, due_at`
+const taskColumns = `id, channel, thread, title, contract_interface, required_caps, depends_on, state, owner, lease_until, created_at, updated_at, priority, assignee, project, offered, version, author, due, due_at, link`
 
 func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 	var (
@@ -756,7 +763,7 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		updatedAt  int64
 	)
 	err := row.Scan(&t.ID, &t.Channel, &t.Thread, &t.Title, &t.ContractInterface, &t.RequiredCaps, &t.DependsOn,
-		&t.State, &owner, &leaseUntil, &createdAt, &updatedAt, &t.Priority, &t.Assignee, &t.Project, &t.Offered, &t.Version, &t.Author, &t.Due, &dueAt)
+		&t.State, &owner, &leaseUntil, &createdAt, &updatedAt, &t.Priority, &t.Assignee, &t.Project, &t.Offered, &t.Version, &t.Author, &t.Due, &dueAt, &t.Link)
 	if err != nil {
 		return Task{}, err
 	}
@@ -1639,7 +1646,27 @@ CREATE TABLE IF NOT EXISTS tasks (
 	author TEXT NOT NULL DEFAULT '',
 	due INTEGER NOT NULL DEFAULT 0,
 	due_at INTEGER,
-	late INTEGER NOT NULL DEFAULT 0
+	late INTEGER NOT NULL DEFAULT 0,
+	link TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS task_log (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	task_id TEXT NOT NULL,
+	at INTEGER NOT NULL,
+	state TEXT,
+	owner TEXT,
+	title TEXT,
+	contract TEXT,
+	depends_on TEXT,
+	priority INTEGER,
+	assignee TEXT
+);
+
+CREATE TABLE IF NOT EXISTS bases (
+	name TEXT PRIMARY KEY,
+	at INTEGER NOT NULL,
+	doc TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS settings (
@@ -1721,4 +1748,5 @@ CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
 CREATE INDEX IF NOT EXISTS idx_events_mentions ON events(id, thread, actor_id, mentions) WHERE mentions <> '';
 CREATE INDEX IF NOT EXISTS idx_tasks_thread_state ON tasks(thread, state);
 CREATE INDEX IF NOT EXISTS idx_locks_agent ON file_locks(owner_agent);
-`
+CREATE INDEX IF NOT EXISTS idx_task_log ON task_log(task_id, id);
+` + historyTriggers

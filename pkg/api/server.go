@@ -157,6 +157,11 @@ func (s *Server) Handler(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/tasks", s.handleTasks)
 	mux.HandleFunc("/api/tasks/get", s.handleTaskGet)
 	mux.HandleFunc("/api/tasks/plan", s.handleTaskPlan)
+	mux.HandleFunc("/api/tasks/history", s.handleTaskHistory)
+	mux.HandleFunc("/api/tasks/link", s.handleTaskLink)
+	mux.HandleFunc("/api/issues", s.handleIssues)
+	mux.HandleFunc("/api/branches", s.handleBranches)
+	mux.HandleFunc("/api/share", s.handleShare)
 	mux.HandleFunc("/api/memories", s.handleMemories)
 	mux.HandleFunc("/api/claim", s.handleClaim)
 	mux.HandleFunc("/api/renew", s.handleRenew)
@@ -271,11 +276,11 @@ func writeBoardErr(w http.ResponseWriter, err error) {
 		writeErr(w, be.code, be.msg)
 	case errors.As(err, &held):
 		writeErr(w, http.StatusConflict, held.Error())
-	case errors.Is(err, db.ErrNoMember), errors.Is(err, db.ErrBadInvite):
+	case errors.Is(err, db.ErrNoMember), errors.Is(err, db.ErrBadInvite), errors.Is(err, db.ErrNotBranch):
 		writeErr(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, db.ErrNameTaken), errors.Is(err, db.ErrStillThere), errors.Is(err, db.ErrMemoryFull):
 		writeErr(w, http.StatusConflict, err.Error())
-	case errors.Is(err, locks.ErrPattern):
+	case errors.Is(err, locks.ErrPattern), errors.Is(err, db.ErrBadDoc):
 		writeErr(w, http.StatusBadRequest, err.Error())
 	case errors.Is(err, db.ErrTaskNotFound):
 		writeErr(w, http.StatusNotFound, "task not found")
@@ -315,7 +320,11 @@ func requireMethod(w http.ResponseWriter, r *http.Request, methods ...string) bo
 }
 
 func decodeBody(w http.ResponseWriter, r *http.Request, dst any) bool {
-	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	return decodeUpTo(w, r, dst, 1<<20)
+}
+
+func decodeUpTo(w http.ResponseWriter, r *http.Request, dst any, limit int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
@@ -1066,6 +1075,8 @@ type taskRequest struct {
 	Project string `json:"project"`
 	// Due is how many minutes the work may take once claimed.
 	Due int `json:"due"`
+	// Link is the issue in a tracker that the task stands for.
+	Link string `json:"link"`
 }
 
 func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
@@ -1166,7 +1177,10 @@ func (s *Server) createTask(d *db.DB, channel string, req taskRequest) (*db.Task
 	}
 	task := db.Task{ID: strings.TrimSpace(req.ID), Channel: channel, Thread: req.Thread, Title: req.Title,
 		ContractInterface: req.Contract, RequiredCaps: req.Caps, DependsOn: strings.Join(depends, ","),
-		Priority: db.DefaultPriority, Project: strings.TrimSpace(req.Project), Author: strings.TrimSpace(req.By), Due: max(0, req.Due)}
+		Priority: db.DefaultPriority, Project: strings.TrimSpace(req.Project), Author: strings.TrimSpace(req.By), Due: max(0, req.Due), Link: req.Link}
+	if req.Link != "" && !validLink(req.Link) {
+		return nil, badRequest("link must be the http address of an issue")
+	}
 	if req.Priority != nil {
 		if task.Priority = *req.Priority; task.Priority < 0 || task.Priority > 3 {
 			return nil, badRequest("priority runs from 0, the most urgent, to 3")

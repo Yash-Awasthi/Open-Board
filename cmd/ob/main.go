@@ -99,6 +99,18 @@ func run(argv []string) int {
 		return cmdMember(g, cmd, rest)
 	case "notes":
 		return cmdNotes(g, rest)
+	case "history":
+		return cmdHistory(g, rest)
+	case "branch", "branches":
+		return cmdBranch(g, rest)
+	case "share":
+		return cmdShare(g, rest)
+	case "issues":
+		return cmdIssues(g, rest)
+	case "worktree":
+		return cmdWorktree(g, rest)
+	case "preflight":
+		return cmdPreflight(g, rest)
 	case "slack":
 		return cmdSlack(rest)
 	case "pause", "resume":
@@ -168,6 +180,12 @@ usage:
   ob retire <agent> [reason...]               # its tasks go back to the queue; ob restore <agent> undoes it
   ob invite <name> [--lead] [--room <room>] [--replace] [what to do...]   # prints a join code for a chat
   ob notes                                    # what sessions in this repository start with
+  ob history <task-id>                        # every change to a task
+  ob branch [list | create <name> | diff <name> | merge <name> | delete <name>]   # a copy of the channel to plan in
+  ob share [--dry-run] [--messages] [--create]   # merge this repository's tasks and notes with other machines, over its remote
+  ob issues pull|push <tracker> ...           # github, gitlab, jira, linear, azure or notion; ob issues shows how
+  ob worktree add <name> | list | remove <name>
+  ob preflight [--base <branch>] [-- <test command>]   # what would hold up a pull request
   ob slack check                              # try out the approvals set up in slack.json
   ob pause | resume                           # stop or go on handing out tasks
   ob lock <path>|#<name> [--task <id>] --as <agent>

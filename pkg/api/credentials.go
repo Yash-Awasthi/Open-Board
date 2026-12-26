@@ -23,12 +23,20 @@ var credentials = []struct {
 // for it. The log is plain text, every agent reads it, and nothing deletes it.
 func refuseCredentials(texts ...string) error {
 	for _, text := range texts {
-		for _, c := range credentials {
-			// Long dashed words look like sk- keys, but keys hold digits.
-			if found := c.re.FindString(text); found != "" && (c.what != "an API key" || strings.ContainsAny(found, "0123456789")) {
-				return badRequest("this looks like it contains %s; the board keeps messages in plain text for everyone, so say where to find it instead", c.what)
-			}
+		if what := FindCredential(text); what != "" {
+			return badRequest("this looks like it contains %s; the board keeps messages in plain text for everyone, so say where to find it instead", what)
 		}
 	}
 	return nil
+}
+
+// FindCredential names the kind of key that text seems to contain, if any.
+func FindCredential(text string) string {
+	for _, c := range credentials {
+		// Long dashed words look like sk- keys, but keys hold digits.
+		if found := c.re.FindString(text); found != "" && (c.what != "an API key" || strings.ContainsAny(found, "0123456789")) {
+			return c.what
+		}
+	}
+	return ""
 }

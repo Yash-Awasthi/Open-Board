@@ -99,6 +99,9 @@ At sprint closure (the last open task in a thread finishes) or on demand (`ob sy
 │   ├── api\server.go                 <-- HTTP & SSE router, per-channel store
 │   ├── api\agents.go                 <-- supervised runs, log SSE, human tie-breakers
 │   ├── db\sqlite.go                  <-- Pure-Go SQLite WAL engine, schema v2 + migration
+│   ├── db\share.go, merge.go         <-- Branches and boards shared between machines: three-way merge
+│   ├── db\history.go                 <-- Change log of tasks, written by triggers
+│   ├── tracker\tracker.go            <-- Issues of GitHub, GitLab, Jira, Linear, Azure DevOps, Notion
 │   ├── grammar\parser.go             <-- Status verbs, word caps, mentions, %*% relay
 │   ├── tasks\leases.go               <-- Lease bounds & autonomous 10s reaper
 │   ├── locks\manager.go              <-- Normalized absolute path lock guard
