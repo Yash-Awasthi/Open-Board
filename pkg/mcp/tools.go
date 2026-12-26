@@ -102,16 +102,16 @@ func toolDefinitions(opts Options, maxWait int) []map[string]any {
 		tool("chat_send", "Message agents or people. With wait, block for the reply.",
 			map[string]any{
 				"to":      str("Name(s), comma separated, or all. Omit to post to the room"),
-				"message": str("Text"),
-				"room":    room,
+				"message": str("Text. Start with summary: to sum up the room"),
+				"room":    str("Default: last one read"),
 				"wait":    num(fmt.Sprintf("Seconds, max %d", maxWait)),
 			}, "message"),
 		tool("chat_read", "Read your unread messages. With wait, block until one arrives. With after, limit or search, show old messages instead.",
 			map[string]any{
-				"room":   room,
+				"room":   str("Default: any with mail"),
 				"wait":   num(fmt.Sprintf("Seconds, max %d", maxWait)),
 				"after":  num("Message id"),
-				"limit":  num("Max 200"),
+				"limit":  num("Max 200, from the last summary"),
 				"search": str("Text to find in any room"),
 			}),
 		tool("board_status", "Who is here, open tasks, file locks and rooms.",
@@ -130,7 +130,7 @@ func toolDefinitions(opts Options, maxWait int) []map[string]any {
 				"note":     str("What changed, or why it failed"),
 				"lease":    num("Seconds, 30-3600, default 300"),
 			}, "op"),
-		tool("board_lock", "Lock files or folders before editing them, or release them. release without paths frees all yours.",
+		tool("board_lock", "Lock files or folders before editing them. release frees them; without paths, all yours.",
 			map[string]any{
 				"paths":   map[string]any{"type": "array", "items": plain("string")},
 				"release": plain("boolean"),
@@ -258,7 +258,7 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 	if err := decode(raw, &a); err != nil {
 		return "", err
 	}
-	room := or(a.Room, DefaultRoom)
+	room := or(a.Room, s.lastRoom())
 	names := recipients(a.To)
 	if slices.Contains(names, s.me()) {
 		// Nobody reads their own mail. A second session of an app is often told
@@ -281,6 +281,9 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 	if posts.repeated {
 		sent = "already " + sent
 	}
+	if room != DefaultRoom && a.Room == "" {
+		sent += " in " + room
+	}
 	for _, w := range posts.warnings {
 		sent += "\nwarning: " + w
 	}
@@ -293,7 +296,7 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 		sent += "\nhas old mail unread, so may be slow: @" + strings.Join(quiet, " @")
 	}
 	if len(away) > 0 {
-		sent += "\nnot here now, will read it later: @" + strings.Join(away, " @")
+		sent += "\nnot here now, will read it later: @" + strings.Join(away, " @") + s.namesakes(ctx, away)
 	}
 	if len(unknown) > 0 {
 		sent += "\nnobody called @" + strings.Join(unknown, " or @") + " has joined" + s.whoIsHere(ctx)
@@ -310,14 +313,16 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 		if left <= 0 {
 			break
 		}
-		events, more, err := s.wait(ctx, room, left)
+		events, _, more, err := s.wait(ctx, room, left)
 		if err != nil {
 			if len(got) > 0 {
 				break
 			}
 			return "", fmt.Errorf("%s, but waiting failed: %w", sent, err)
 		}
-		got = append(got, events...)
+		if got = append(got, events...); len(got) > 0 {
+			s.setRoom(room)
+		}
 		if replied(events, names) {
 			if more {
 				return formatEvents(got) + moreUnread, nil
@@ -350,25 +355,57 @@ func (s *session) read(ctx context.Context, raw json.RawMessage) (string, error)
 	if a.Search != "" {
 		return s.search(ctx, a.Search, a.Limit)
 	}
-	room := or(a.Room, DefaultRoom)
 	if a.After > 0 || a.Limit > 0 {
-		return s.history(ctx, room, a.After, a.Limit)
+		return s.history(ctx, or(a.Room, s.lastRoom()), a.After, a.Limit)
 	}
-	events, more, err := s.wait(ctx, room, clampWait(a.Wait))
+	events, room, more, err := s.wait(ctx, strings.TrimSpace(a.Room), clampWait(a.Wait))
 	if err != nil {
 		return "", err
 	}
 	if len(events) == 0 {
-		text := "no new messages in " + room
+		text := "no new messages"
+		if a.Room != "" {
+			text += " in " + room
+		}
 		if a.Wait > 0 {
 			text += s.othersWaiting(ctx)
+		} else if s.emptyReads(1) > 1 {
+			text += "; you will be told when mail comes, so stop checking"
 		}
 		return text, nil
 	}
-	if more {
-		return formatEvents(events) + moreUnread, nil
+	s.emptyReads(0)
+	s.setRoom(room)
+	text := formatEvents(events)
+	if a.Room == "" && room != DefaultRoom {
+		text = "in " + room + ":\n" + text
 	}
-	return formatEvents(events), nil
+	if more {
+		text += moreUnread
+	}
+	return text, nil
+}
+
+func (s *session) lastRoom() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return or(s.room, DefaultRoom)
+}
+
+func (s *session) setRoom(room string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.room = room
+}
+
+// emptyReads adds n to the count of fruitless reads, or with 0 starts it afresh.
+func (s *session) emptyReads(n int) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.empty += n; n == 0 {
+		s.empty = 0
+	}
+	return s.empty
 }
 
 func (s *session) history(ctx context.Context, room string, after int64, limit int) (string, error) {
@@ -380,9 +417,12 @@ func (s *session) history(ctx context.Context, room string, after int64, limit i
 	if after > 0 {
 		path = "/api/events?"
 		q.Set("after", fmt.Sprint(after))
+	} else {
+		q.Set("summary", "1")
 	}
 	var out struct {
-		Events []event `json:"events"`
+		Events  []event `json:"events"`
+		Summary int64   `json:"summary"`
 	}
 	if err := s.c.call(ctx, http.MethodGet, path+q.Encode(), nil, &out); err != nil {
 		return "", err
@@ -391,9 +431,17 @@ func (s *session) history(ctx context.Context, room string, after int64, limit i
 		return "nothing in " + room, nil
 	}
 	text, shown := formatOld(out.Events, after > 0)
+	s.setRoom(room)
+	from := shown[0].ID
+	if from == out.Summary && len(shown) > 1 {
+		from = shown[1].ID // messages may be missing between the two
+	}
+	if out.Summary > 0 {
+		text += "\n(from the last summary; after 1 shows older)"
+	}
 	// Best effort: at worst the agent is shown these again.
 	_ = s.c.call(ctx, http.MethodPost, "/api/ack", map[string]any{
-		"channel": s.c.Channel, "agent": s.me(), "thread": room, "from": shown[0].ID, "cursor": shown[len(shown)-1].ID,
+		"channel": s.c.Channel, "agent": s.me(), "thread": room, "from": from, "cursor": shown[len(shown)-1].ID,
 	}, nil)
 	return text, nil
 }
@@ -443,6 +491,33 @@ func formatOld(events []event, forward bool) (string, []event) {
 	}
 	kept := events[len(events)-n:]
 	return fmt.Sprintf("(%d older left out)\n", len(events)-n) + formatEvents(kept), kept
+}
+
+// namesakes points from a closed session to a live one of the same app.
+func (s *session) namesakes(ctx context.Context, away []string) string {
+	var out struct {
+		Agents []agentRow `json:"agents"`
+	}
+	if s.c.call(ctx, http.MethodGet, "/api/agents", nil, &out) != nil {
+		return ""
+	}
+	base := func(name string) string {
+		if i := strings.LastIndexByte(name, '-'); i > 0 && strings.Trim(name[i+1:], "0123456789") == "" {
+			return name[:i]
+		}
+		return name
+	}
+	var names []string
+	for _, a := range out.Agents {
+		same := slices.ContainsFunc(away, func(n string) bool { return base(n) == base(a.Name) && n != a.Name })
+		if same && a.Name != s.me() && a.here(time.Now()) && len(names) < 10 {
+			names = append(names, "@"+a.Name)
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return "; running now: " + strings.Join(names, " ")
 }
 
 // whoIsHere lists the reachable agents, to put a misspelled name right.
@@ -783,24 +858,27 @@ func splitWords(text string, max int) []string {
 	return append(parts, strings.TrimSpace(text[start:]))
 }
 
-// wait long-polls the inbox for messages from others, in slices the broker accepts.
-func (s *session) wait(ctx context.Context, room string, seconds int) ([]event, bool, error) {
+// wait long-polls the inbox for messages from others, in slices the broker
+// accepts. Without a room it takes any that has mail, and returns which.
+func (s *session) wait(ctx context.Context, room string, seconds int) ([]event, string, bool, error) {
 	q := url.Values{}
 	q.Set("max_bytes", fmt.Sprint(maxReadBytes))
 	q.Set("agent", s.me())
 	q.Set("thread", room)
+	q.Set("any", "1")
 	q.Set("others", "1")
 	q.Set("wait", fmt.Sprint(seconds))
 	callCtx, cancel := context.WithTimeout(ctx, time.Duration(seconds)*time.Second+callTimeout)
 	defer cancel()
 	var out struct {
+		Thread string  `json:"thread"`
 		Events []event `json:"events"`
 		More   bool    `json:"more"`
 	}
 	if err := s.c.call(callCtx, http.MethodGet, "/api/inbox?"+q.Encode(), nil, &out); err != nil {
-		return nil, false, err
+		return nil, "", false, err
 	}
-	return out.Events, out.More, nil
+	return out.Events, out.Thread, out.More, nil
 }
 
 // unreadNotice tells a busy agent about mail without it having to check. It

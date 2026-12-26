@@ -25,6 +25,7 @@ var validVerbs = map[string]bool{
 	"ask":         true,
 	"reply":       true,
 	"note":        true,
+	"summary":     true,
 }
 
 // ParsedMessage is one validated board message.
@@ -41,7 +42,7 @@ type ParsedMessage struct {
 
 // Verbs returns the protocol's verbs, in documentation order.
 func Verbs() []string {
-	return []string{"claim", "working", "done", "stuck", "help", "failed", "lock", "unlock", "review-ok", "review-fail", "slice", "ask", "reply"}
+	return []string{"claim", "working", "done", "stuck", "help", "failed", "lock", "unlock", "review-ok", "review-fail", "slice", "ask", "reply", "summary"}
 }
 
 // ParseAndValidate parses a message and enforces the protocol. Plain prose
@@ -89,7 +90,8 @@ func ParseAndValidateInto(raw string, dst *ParsedMessage, mentionBuf []string) e
 	first, rest := splitFirst(trimmed)
 	verb := strings.ToLower(strings.TrimRight(first, ":!.,"))
 
-	if !validVerbs[verb] {
+	// "Summary of the talk" is prose; readers start at a real summary.
+	if !validVerbs[verb] || verb == "summary" && !strings.HasSuffix(first, ":") {
 		// A word with a protocol separator or a badge shape is a broken verb;
 		// anything else is ordinary prose and lands as a note.
 		if strings.Contains(first, ":") || strings.HasPrefix(first, "**") || isBadge(first) {

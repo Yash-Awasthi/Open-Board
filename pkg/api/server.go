@@ -508,7 +508,21 @@ func (s *Server) handleRecent(w http.ResponseWriter, r *http.Request) {
 	if events == nil {
 		events = []db.Event{}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"events": events})
+	out := map[string]any{}
+	if thread := r.URL.Query().Get("thread"); thread != "" && len(events) > 0 && r.URL.Query().Get("summary") == "1" {
+		summary, err := d.LatestSummary(thread)
+		if err != nil {
+			writeBoardErr(w, err)
+			return
+		}
+		if summary != nil {
+			out["summary"] = summary.ID
+			events = slices.DeleteFunc(events, func(e db.Event) bool { return e.ID <= summary.ID })
+			events = append([]db.Event{*summary}, events...)
+		}
+	}
+	out["events"] = events
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
@@ -792,11 +806,12 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 	}
 	agent := r.URL.Query().Get("agent")
 	thread := r.URL.Query().Get("thread")
-	if agent == "" || thread == "" {
-		writeErr(w, http.StatusBadRequest, "agent and thread are required")
+	q := r.URL.Query()
+	anywhere := thread == "" && q.Get("any") == "1"
+	if agent == "" || thread == "" && !anywhere {
+		writeErr(w, http.StatusBadRequest, "agent and thread (or any=1) are required")
 		return
 	}
-	q := r.URL.Query()
 	peek := q.Get("peek") == "true" || q.Get("peek") == "1"
 	others := q.Get("others") == "true" || q.Get("others") == "1"
 	wait := 0
@@ -825,6 +840,12 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 		// Take the signal before reading so a post between read and wait is not missed.
 		signal := s.postSignal()
 		var err error
+		if anywhere {
+			if thread, err = unreadRoom(d, agent); err != nil {
+				writeBoardErr(w, err)
+				return
+			}
+		}
 		cursor, err = d.GetCursor(agent, thread)
 		if err != nil {
 			writeBoardErr(w, err)
@@ -894,6 +915,16 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 		"unread": len(events),
 		"more":   more,
 	})
+}
+
+// unreadRoom picks the room to read when the agent names none: the home room
+// unless only others have mail.
+func unreadRoom(d *db.DB, agent string) (string, error) {
+	list, err := d.Unread(agent, false)
+	if err != nil || len(list) == 0 || slices.ContainsFunc(list, func(t db.ThreadUnread) bool { return t.Thread == db.HomeThread }) {
+		return db.HomeThread, err
+	}
+	return list[0].Thread, nil
 }
 
 func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {

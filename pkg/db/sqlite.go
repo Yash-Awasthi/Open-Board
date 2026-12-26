@@ -492,6 +492,18 @@ func (d *DB) RecentEvents(thread string, limit int) ([]Event, error) {
 	return events, nil
 }
 
+// LatestSummary returns a thread's newest summary, or nil.
+func (d *DB) LatestSummary(thread string) (*Event, error) {
+	e, err := scanEvent(d.conn.QueryRow(`SELECT `+eventColumns+` FROM events WHERE thread = ? AND event_type = 'summary' ORDER BY id DESC LIMIT 1`, thread))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &e, nil
+}
+
 // likeEscaper makes LIKE treat a value literally; use it with ESCAPE '!'.
 var likeEscaper = strings.NewReplacer("!", "!!", "%", "!%", "_", "!_")
 

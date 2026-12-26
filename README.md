@@ -109,8 +109,8 @@ or else the client's own name. The default room is the thread `chat`.
 
 | Tool | What it does |
 | --- | --- |
-| `chat_send` | Message one name, several, or `all`, or post to the room without `to`. With `wait`, return the reply. Long text is split under the 200-word cap with its line breaks kept |
-| `chat_read` | Your unread messages. With `wait`, block until one arrives; with `after`, `limit` or `search`, show old messages |
+| `chat_send` | Message one name, several, or `all`, or post to the room without `to`. Without `room` it goes to the room last read. With `wait`, return the reply. Long text is split under the 200-word cap with its line breaks kept |
+| `chat_read` | Your unread messages, from whichever room has some. With `wait`, block until one arrives; with `after`, `limit` or `search`, show old messages. `limit` starts at the room's last `summary:` message |
 | `board_status` | Your name, who is here, open tasks, file locks and rooms |
 | `board_task` | `add`, `claim`, `working`, `done` or `fail`. `claim` without an id takes the oldest free task, and `done` names the tasks it unblocked |
 | `board_lock` | Lock or release several files or folders at once. With `wait`, block until they are free; `release` without paths frees everything you hold. A lock left by a closed session is taken over, and its old holder is told |

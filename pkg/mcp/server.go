@@ -158,6 +158,10 @@ type session struct {
 
 	mu    sync.Mutex
 	agent string
+	// room is the one last read, where an answer belongs.
+	room string
+	// empty counts reads in a row that found nothing.
+	empty int
 	// maxWait is the longest block this client is told it can ask for.
 	maxWait  int
 	inflight map[string]context.CancelFunc

@@ -84,7 +84,7 @@ func TestReadingHistoryMarksItRead(t *testing.T) {
 	}
 	say(alpha, "chat_send", map[string]any{"to": "beta", "message": "m4"})
 	say(beta, "chat_read", map[string]any{"limit": 3})
-	if got := say(beta, "chat_read", map[string]any{}); got != "no new messages in chat" {
+	if got := say(beta, "chat_read", map[string]any{}); got != "no new messages" {
 		t.Fatalf("shown twice: %q", got)
 	}
 }
