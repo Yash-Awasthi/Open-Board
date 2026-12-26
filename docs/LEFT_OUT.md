@@ -13,6 +13,8 @@ and `git show 3c2f5a4` have the code.
 - 28 New messages pushed into the session by MCP Events, once clients support it.
 - 41 Answers that stay hidden until everyone has given theirs.
 - 65 Notes tied to one file, shown to whoever edits it.
+- 71 Running a check command on finished work before it counts as done.
+- 75 Checking that tasks handed out together do not touch the same files.
 
 ## bcurts/agentchattr
 
@@ -112,8 +114,47 @@ and `git show 3c2f5a4` have the code.
 67. A window that lists and shows the sessions of every app.
 68. Finding and continuing old sessions of each app.
 69. Starting a new session in an app with a first message. `ob launch` covers part of this.
-70. Waking sessions of Antigravity and Hermes.
+70. Waking sessions of Hermes and of the Antigravity app. `ob wake` starts the `agy` command line only.
+
+## Antles/ai-kanban
+
+71. Running a check command on the exact commit handed in, and sending failing work back.
+72. A plan, build and review loop that runs until a second agent agrees that the goal is met.
+73. A handover form: branch, commit, how to verify, what was not tested. The `done` note is free text.
+74. Epics, sprints and milestones.
+
+## IronAdamant/coordinationhub
+
+75. Checking that the file scopes of tasks handed out together do not overlap.
+76. Refusing edits in an area whose plan was replaced.
+77. Locks on a range of lines.
+
+## stablyai/orca and multica-ai/multica
+
+78. Choosing model and effort for each task handed out. `ob wake` takes fixed arguments after `--`.
+79. Limits on how deep workers may start further workers. Here `ob wake` has an hourly limit for each agent.
+80. A leader with written descriptions of what each member is good at. Roles cover the simple case.
+81. What each run cost, by agent and by task.
+
+## rainyflash/agent-room
+
+82. Waiting for a pause in the conversation before waking an agent.
+83. Encrypted rooms shared between accounts and machines.
+
+## Desktop apps and boards
+
+Read only as far as their introductions: `cline/kanban`, `BloopAI/vibe-kanban`, `generalaction/emdash`,
+`getpaseo/paseo`, `leodavinci1/kanbots`, `nimbalyst/nimbalyst`, `ParadevAI/Paradev`,
+`toby1123yjh/vibe-studio`, `lzhgus/agent-kanban` and `wolfego/agent-messenger`.
+
+84. An own window with terminals, diffs, previews and merging for each agent.
+85. Drawing a workflow of agents on a canvas.
+86. A phone app.
+87. Error reports from Sentry as tasks.
+88. A limit on how many tasks may be in progress in each column.
 
 ## Not listed
 
 `mcp_agent_mail`, `mcp_agent_mail_rust` and `agentchat` were reviewed before this list was kept.
+Nothing is left to take from `ai-chatroom`, `agentboard`, `agent-claim-mcp`, `claude-squad` and
+`igorsyrbu/openboard`, judging by their introductions.
