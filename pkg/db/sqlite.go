@@ -82,6 +82,8 @@ type Agent struct {
 	// session keeps its name and a hook can tell who it runs for.
 	Session string `json:"session,omitempty"`
 	HostPID int    `json:"host_pid,omitempty"`
+	// Folder is the name of the folder the session works in.
+	Folder string `json:"folder,omitempty"`
 }
 
 // ThreadSummary is one row of the channel's thread list.
@@ -174,13 +176,13 @@ func (d *DB) migrate() error {
 		if err := d.migrateLegacy(); err != nil {
 			return err
 		}
-		_, err := d.conn.Exec(`PRAGMA user_version = 3`)
+		_, err := d.conn.Exec(`PRAGMA user_version = 4`)
 		return err
 	}
 
 	// A database already at the current version needs no DDL: reopening a
 	// board must not replay every CREATE TABLE on each broker start.
-	if version >= 3 && d.tableExists("events") {
+	if version >= 4 && d.tableExists("events") {
 		return nil
 	}
 
@@ -198,10 +200,15 @@ func (d *DB) migrate() error {
 			return err
 		}
 	}
+	if (version == 2 || version == 3) && d.tableExists("agents") {
+		if _, err := tx.Exec(`ALTER TABLE agents ADD COLUMN folder TEXT NOT NULL DEFAULT ''`); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(schemaV2 + indexV2); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`PRAGMA user_version = 3`); err != nil {
+	if _, err := tx.Exec(`PRAGMA user_version = 4`); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -983,6 +990,15 @@ func (d *DB) ReleaseLocksForTask(taskID string) (int64, error) {
 	return res.RowsAffected()
 }
 
+// ReleaseLocksForAgent frees every lock held under a name.
+func (d *DB) ReleaseLocksForAgent(agent string) (int64, error) {
+	res, err := d.conn.Exec(`DELETE FROM file_locks WHERE owner_agent = ?`, agent)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 // ListLocks lists every held lock, oldest first.
 func (d *DB) ListLocks() ([]FileLock, error) {
 	rows, err := d.conn.Query(`SELECT file_path, lock_key, owner_task, owner_agent, acquired_at FROM file_locks ORDER BY acquired_at ASC`)
@@ -1062,15 +1078,16 @@ func (d *DB) GetAgent(name string) (*Agent, error) {
 	return &a, nil
 }
 
-// BindAgent records which client session a registered name belongs to.
-func (d *DB) BindAgent(name, session string, hostPID int) error {
-	_, err := d.conn.Exec(`UPDATE agents SET session = ?, host_pid = ? WHERE name = ?`, session, hostPID, name)
+// BindAgent records which client session a registered name belongs to, and the
+// folder it works in.
+func (d *DB) BindAgent(name, session string, hostPID int, folder string) error {
+	_, err := d.conn.Exec(`UPDATE agents SET session = ?, host_pid = ?, folder = ? WHERE name = ?`, session, hostPID, folder, name)
 	return err
 }
 
 // ListAgents lists registered agents by name.
 func (d *DB) ListAgents() ([]Agent, error) {
-	rows, err := d.conn.Query(`SELECT name, capabilities, COALESCE(pid, 0), COALESCE(state, 'idle'), last_seen, session, host_pid FROM agents ORDER BY name ASC`)
+	rows, err := d.conn.Query(`SELECT name, capabilities, COALESCE(pid, 0), COALESCE(state, 'idle'), last_seen, session, host_pid, folder FROM agents ORDER BY name ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1082,7 +1099,7 @@ func (d *DB) ListAgents() ([]Agent, error) {
 			a        Agent
 			lastSeen int64
 		)
-		if err := rows.Scan(&a.Name, &a.Capabilities, &a.PID, &a.State, &lastSeen, &a.Session, &a.HostPID); err != nil {
+		if err := rows.Scan(&a.Name, &a.Capabilities, &a.PID, &a.State, &lastSeen, &a.Session, &a.HostPID, &a.Folder); err != nil {
 			return nil, err
 		}
 		a.LastSeen = msToTime(lastSeen)
@@ -1161,6 +1178,23 @@ func (d *DB) Unread(agent string, direct bool) ([]ThreadUnread, error) {
 	return out, rows.Err()
 }
 
+// UnreadSince returns when the oldest unread message naming agent was posted,
+// or the zero time.
+func (d *DB) UnreadSince(agent string) (time.Time, error) {
+	var at int64
+	err := d.conn.QueryRow(`
+		SELECT created_at FROM events WHERE id = (
+			SELECT MIN(e.id) FROM events e INDEXED BY idx_events_mentions
+			LEFT JOIN agent_cursors c ON c.agent_name = ? AND c.thread = e.thread
+			WHERE e.mentions <> '' AND e.id > COALESCE(c.cursor_index, 0) AND lower(e.actor_id) <> lower(?)
+			  AND e.mentions LIKE ? ESCAPE '!')
+	`, agent, agent, mentionPattern(agent)).Scan(&at)
+	if errors.Is(err, sql.ErrNoRows) {
+		return time.Time{}, nil
+	}
+	return msToTime(at), err
+}
+
 func quoteIdent(s string) string {
 	return `"` + strings.ReplaceAll(s, `"`, `""`) + `"`
 }
@@ -1215,7 +1249,8 @@ CREATE TABLE IF NOT EXISTS agents (
 	state TEXT DEFAULT 'idle',
 	last_seen INTEGER NOT NULL,
 	session TEXT NOT NULL DEFAULT '',
-	host_pid INTEGER NOT NULL DEFAULT 0
+	host_pid INTEGER NOT NULL DEFAULT 0,
+	folder TEXT NOT NULL DEFAULT ''
 );
 `
 

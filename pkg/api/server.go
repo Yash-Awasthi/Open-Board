@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/Yash-Awasthi/open-board/pkg/agents"
 	"github.com/Yash-Awasthi/open-board/pkg/cloud"
@@ -305,20 +306,10 @@ func validName(name string, max int) bool {
 	if name == "" || len(name) > max {
 		return false
 	}
-	return !strings.ContainsAny(name, " \t\r\n/\\")
+	return !strings.ContainsAny(name, " /\\") && !strings.ContainsFunc(name, func(r rune) bool { return !unicode.IsPrint(r) })
 }
 
-func validActor(name string) bool {
-	if !validName(name, 64) {
-		return false
-	}
-	for _, r := range name {
-		if r < 0x20 {
-			return false
-		}
-	}
-	return true
-}
+func validActor(name string) bool { return validName(name, 64) }
 
 // ---- handlers ----
 
@@ -638,6 +629,10 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	if err := refuseCredentials(req.Content); err != nil {
+		writeBoardErr(w, err)
+		return
+	}
 
 	warnings := []string{}
 	locker := locks.New(d)
@@ -741,9 +736,9 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	}
 	s.maybeWake(d, channel, req.Thread, parsed.Mentions, parsed.Raw)
 
-	away, unknown := s.absent(d, parsed.Mentions)
+	away, unknown, quiet := s.absent(d, parsed.Mentions)
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"event": event, "warnings": warnings, "away": away, "unknown": unknown,
+		"event": event, "warnings": warnings, "away": away, "unknown": unknown, "quiet": quiet,
 	})
 }
 
@@ -889,6 +884,7 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 		Agent   string `json:"agent"`
 		Thread  string `json:"thread"`
 		Cursor  int64  `json:"cursor"`
+		From    int64  `json:"from"`
 	}
 	if !decodeBody(w, r, &req) {
 		return
@@ -897,11 +893,31 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "agent and thread are required")
 		return
 	}
-	if err := d.SetCursor(req.Agent, req.Thread, req.Cursor); err != nil {
+	cursor, err := d.GetCursor(req.Agent, req.Thread)
+	if err != nil {
 		writeBoardErr(w, err)
 		return
 	}
-	cursor, _ := d.GetCursor(req.Agent, req.Thread)
+	// from is the first message the agent saw. The cursor cannot say "read, but
+	// not what came before", so it stays when older mail is unread.
+	skips := false
+	if req.From > 0 {
+		unread, err := d.Mentioned(req.Agent, req.Thread, cursor, 100)
+		if err != nil {
+			writeBoardErr(w, err)
+			return
+		}
+		skips = slices.ContainsFunc(unread, func(e db.Event) bool {
+			return e.ID < req.From && !strings.EqualFold(e.ActorID, req.Agent)
+		}) || len(unread) == 100 && unread[99].ID < req.From
+	}
+	if !skips {
+		if err := d.SetCursor(req.Agent, req.Thread, req.Cursor); err != nil {
+			writeBoardErr(w, err)
+			return
+		}
+		cursor = max(cursor, req.Cursor)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"agent": req.Agent, "thread": req.Thread, "cursor": cursor})
 }
 
@@ -961,7 +977,18 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 // createTask inserts a task. Without an explicit id it allocates the thread's
 // next T<n>, retrying when a concurrent create took it first.
 func (s *Server) createTask(d *db.DB, channel string, req taskRequest) (*db.Task, error) {
+	if err := refuseCredentials(req.Title, req.Contract); err != nil {
+		return nil, err
+	}
 	depends := strings.TrimSpace(req.Depends)
+	if depends != "" {
+		// A task waiting on a name nobody created could never be claimed.
+		if _, err := d.GetTask(depends); errors.Is(err, db.ErrTaskNotFound) {
+			return nil, badRequest("there is no task %s to depend on", strconv.Quote(depends))
+		} else if err != nil {
+			return nil, err
+		}
+	}
 	if id := strings.TrimSpace(req.ID); id != "" {
 		if !validName(id, 80) {
 			return nil, badRequest("task id is not valid")
@@ -1130,6 +1157,10 @@ func (s *Server) handleDone(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "task_id and agent are required")
 		return
 	}
+	if err := refuseCredentials(req.Summary); err != nil {
+		writeBoardErr(w, err)
+		return
+	}
 	t, err := d.CompleteTask(req.TaskID, req.Agent, req.Force)
 	if err != nil {
 		writeBoardErr(w, err)
@@ -1247,6 +1278,8 @@ type agentView struct {
 	Alive *bool `json:"alive,omitempty"`
 	// Waiting means the agent is blocked on its inbox right now.
 	Waiting bool `json:"waiting,omitempty"`
+	// UnreadSince dates the oldest mail a running agent has not read.
+	UnreadSince *time.Time `json:"unread_since,omitempty"`
 }
 
 func agentViews(list []db.Agent) []agentView {
@@ -1348,6 +1381,14 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 			views[i].Waiting = s.waiting[channel+"/"+views[i].Name] > 0
 		}
 		s.mu.Unlock()
+		for i, v := range views {
+			if v.Alive == nil || !*v.Alive {
+				continue
+			}
+			if since, err := d.UnreadSince(v.Name); err == nil && !since.IsZero() {
+				views[i].UnreadSince = &since
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"agents": views, "running": processViews(s.Supervisor)})
 	case http.MethodPost:
 		var req struct {
@@ -1357,6 +1398,7 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 
 			Session string `json:"session"`
 			HostPID int    `json:"host_pid"`
+			Folder  string `json:"folder"`
 		}
 		if !decodeBody(w, r, &req) {
 			return
@@ -1368,11 +1410,15 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 		if req.Caps == "" {
 			req.Caps = "fs:read,fs:write,cmd:run"
 		}
+		if err := s.dropOldLocks(d, req.Name, req.Session, req.PID); err != nil {
+			writeBoardErr(w, err)
+			return
+		}
 		if err := d.UpsertAgent(req.Name, req.Caps, req.PID, "idle"); err != nil {
 			writeBoardErr(w, err)
 			return
 		}
-		if err := d.BindAgent(req.Name, req.Session, req.HostPID); err != nil {
+		if err := d.BindAgent(req.Name, req.Session, req.HostPID, req.Folder); err != nil {
 			writeBoardErr(w, err)
 			return
 		}

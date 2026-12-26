@@ -21,6 +21,7 @@ func TestMigrateV2(t *testing.T) {
 		DROP INDEX idx_events_mentions;
 		ALTER TABLE agents DROP COLUMN session;
 		ALTER TABLE agents DROP COLUMN host_pid;
+		ALTER TABLE agents DROP COLUMN folder;
 		PRAGMA user_version = 2;`); err != nil {
 		t.Fatal(err)
 	}
@@ -30,14 +31,34 @@ func TestMigrateV2(t *testing.T) {
 		if d, err = OpenFile(path); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.BindAgent("amy", "s1", 7); err != nil {
+		if err := d.BindAgent("amy", "s1", 7, "shop"); err != nil {
 			t.Fatal(err)
 		}
 		list, err := d.ListAgents()
-		if err != nil || len(list) != 1 || list[0].Session != "s1" || list[0].HostPID != 7 {
+		if err != nil || len(list) != 1 || list[0].Session != "s1" || list[0].HostPID != 7 || list[0].Folder != "shop" {
 			t.Fatalf("agents: %+v %v", list, err)
 		}
 		d.Close()
+	}
+}
+
+// So does a version 3 board, which lacks only the folder.
+func TestMigrateV3(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "board.sqlite")
+	d, err := OpenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.conn.Exec(`ALTER TABLE agents DROP COLUMN folder; PRAGMA user_version = 3;`); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	if d, err = OpenFile(path); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if _, err := d.ListAgents(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -69,6 +90,9 @@ func TestUnreadIsFastOnALargeBoard(t *testing.T) {
 	for range 5 {
 		start := time.Now()
 		if _, err := d.Unread("carl", false); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := d.UnreadSince("carl"); err != nil {
 			t.Fatal(err)
 		}
 		best = min(best, time.Since(start))

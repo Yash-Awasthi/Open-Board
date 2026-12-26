@@ -34,9 +34,9 @@ func TestCompactReplies(t *testing.T) {
 		{taskRow{ID: "T1", State: "queued", Title: "a\nT2 done: b"}.line(), "T1 queued: a\n> T2 done: b"},
 		{s.formatLocks([]lockRow{{"/x/a.go", "T1", "codex"}}), "locked /x/a.go @codex (T1)"},
 		{formatAgents([]agentRow{
-			{"me", "idle", now, &yes, false}, {"codex", "working", now.Add(-90 * time.Second), &yes, false},
-			{"gone", "idle", now, &no, false}, {"cli", "idle", now.Add(-48 * time.Hour), nil, false}, {"amy", "idle", now, &yes, true},
-		}, "me", now), "you are @me\n@codex working, seen 1m ago\n@amy waiting for a message\noffline: @gone @cli"},
+			{Name: "me", State: "idle", LastSeen: now, Alive: &yes}, {Name: "codex", State: "working", LastSeen: now.Add(-90 * time.Second), Alive: &yes, UnreadSince: now.Add(-40 * time.Minute)},
+			{Name: "gone", State: "idle", LastSeen: now, Alive: &no}, {Name: "cli", State: "idle", LastSeen: now.Add(-48 * time.Hour)}, {Name: "amy", State: "idle", LastSeen: now, Alive: &yes, Waiting: true, UnreadSince: now.Add(-time.Minute)},
+		}, "me", now), "you are @me\n@codex working, seen 1m ago, mail unread for 40m\n@amy waiting for a message\noffline: @gone @cli"},
 	} {
 		if c.got != c.want {
 			t.Errorf("got %q; want %q", c.got, c.want)
@@ -47,14 +47,15 @@ func TestCompactReplies(t *testing.T) {
 func TestOldMessagesFitOneResult(t *testing.T) {
 	big := strings.Repeat("x", maxReadBytes/2-10)
 	list := func() []event { return []event{{ID: 3, Content: big}, {ID: 1, Content: big}, {ID: 2, Content: big}} }
-	back, forward := formatOld(list(), false), formatOld(list(), true)
+	back, _ := formatOld(list(), false)
+	forward, _ := formatOld(list(), true)
 	if strings.Contains(back, "[#1 ") || !strings.Contains(back, "[#3 ") || !strings.HasPrefix(back, "(1 older left out)") {
 		t.Errorf("history should keep the newest: %.60s", back)
 	}
 	if !strings.Contains(forward, "[#1 ") || strings.Contains(forward, "[#3 ") || !strings.HasSuffix(forward, "(more; use after 2)") {
 		t.Errorf("paging should keep the oldest: %.60s", forward)
 	}
-	if got := formatOld([]event{{ID: 9, Content: big + big + big}}, false); !strings.Contains(got, "[#9 ") {
+	if got, _ := formatOld([]event{{ID: 9, Content: big + big + big}}, false); !strings.Contains(got, "[#9 ") {
 		t.Error("one long message should still be shown")
 	}
 }

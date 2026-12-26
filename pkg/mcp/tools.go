@@ -32,7 +32,37 @@ const maxReadBytes = 12000
 
 const moreUnread = "\n(more unread; call again)"
 
-var quoteLines = strings.NewReplacer("\r\n", "\n> ", "\n", "\n> ", "\r", "\n> ", "\u2028", "\n> ", "\u2029", "\n> ")
+var lineBreaks = strings.NewReplacer("\r\n", "\n> ", "\n", "\n> ", "\r", "\n> ", "\v", "\n> ", "\f", "\n> ",
+	"\u0085", "\n> ", "\u2028", "\n> ", "\u2029", "\n> ")
+
+// quote makes stored text safe to show. Later lines are marked so they cannot
+// pass for the board's own, and a run of characters that a person would not
+// see, but a model would read, becomes one visible mark.
+func quote(text string) string {
+	text = lineBreaks.Replace(text)
+	if !strings.ContainsFunc(text, hidden) {
+		return text
+	}
+	var b strings.Builder
+	inRun := false
+	for _, r := range text {
+		if !hidden(r) {
+			b.WriteRune(r)
+		} else if !inRun {
+			b.WriteString("[hidden]")
+		}
+		inRun = hidden(r)
+	}
+	return b.String()
+}
+
+func hidden(r rune) bool {
+	switch r {
+	case '\n', '\t', '\u200c', '\u200d': // the joiners belong to emoji and scripts
+		return false
+	}
+	return unicode.In(r, unicode.Cc, unicode.Cf) || r >= 0xE0100 && r <= 0xE01EF
+}
 
 // toolDefinitions lists the tools. A client pays for this text in every
 // session, so related actions share one tool. maxWait is the longest block to
@@ -249,6 +279,9 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 		return slices.DeleteFunc(slices.Clone(names), func(n string) bool { return !slices.Contains(list, n) })
 	}
 	away, unknown := among(posts.away), among(posts.unknown)
+	if quiet := among(posts.quiet); len(quiet) > 0 {
+		sent += "\nhas old mail unread, so may be slow: @" + strings.Join(quiet, " @")
+	}
 	if len(away) > 0 {
 		sent += "\nnot here now, will read it later: @" + strings.Join(away, " @")
 	}
@@ -347,7 +380,12 @@ func (s *session) history(ctx context.Context, room string, after int64, limit i
 	if len(out.Events) == 0 {
 		return "nothing in " + room, nil
 	}
-	return formatOld(out.Events, after > 0), nil
+	text, shown := formatOld(out.Events, after > 0)
+	// Best effort: at worst the agent is shown these again.
+	_ = s.c.call(ctx, http.MethodPost, "/api/ack", map[string]any{
+		"channel": s.c.Channel, "agent": s.me(), "thread": room, "from": shown[0].ID, "cursor": shown[len(shown)-1].ID,
+	}, nil)
+	return text, nil
 }
 
 func (s *session) search(ctx context.Context, text string, limit int) (string, error) {
@@ -367,12 +405,14 @@ func (s *session) search(ctx context.Context, text string, limit int) (string, e
 	for i := range out.Events {
 		out.Events[i].ActorID += " in " + out.Events[i].Thread
 	}
-	return formatOld(out.Events, false), nil
+	found, _ := formatOld(out.Events, false)
+	return found, nil
 }
 
 // formatOld shows past messages oldest first, dropping what would outgrow one
-// result: the latest when paging forward, otherwise the oldest.
-func formatOld(events []event, forward bool) string {
+// result: the latest when paging forward, otherwise the oldest. It also returns
+// the messages it kept.
+func formatOld(events []event, forward bool) (string, []event) {
 	sort.Slice(events, func(i, j int) bool { return events[i].ID < events[j].ID })
 	size, n := 0, len(events)
 	for i := range events {
@@ -387,11 +427,12 @@ func formatOld(events []event, forward bool) string {
 	}
 	switch {
 	case n == len(events):
-		return formatEvents(events)
+		return formatEvents(events), events
 	case forward:
-		return formatEvents(events[:n]) + fmt.Sprintf("\n(more; use after %d)", events[n-1].ID)
+		return formatEvents(events[:n]) + fmt.Sprintf("\n(more; use after %d)", events[n-1].ID), events[:n]
 	}
-	return fmt.Sprintf("(%d older left out)\n", len(events)-n) + formatEvents(events[len(events)-n:])
+	kept := events[len(events)-n:]
+	return fmt.Sprintf("(%d older left out)\n", len(events)-n) + formatEvents(kept), kept
 }
 
 // whoIsHere lists the reachable agents, to put a misspelled name right.
@@ -629,13 +670,13 @@ func (s *session) chatSend(ctx context.Context, room string, names []string, mes
 	for i, n := range names {
 		mentions[i] = "@" + n
 	}
-	for _, part := range splitWords(message, grammar.WordCap-len(mentions)-10) {
-		reply, err := s.post(ctx, room, addressed(part, mentions))
+	for i, part := range splitWords(message, grammar.WordCap-len(mentions)-10) {
+		reply, err := s.post(ctx, room, addressed(part, mentions, i == 0))
 		if err != nil {
 			return sent, err
 		}
 		sent.ids, sent.warnings = append(sent.ids, reply.Event.ID), append(sent.warnings, reply.Warnings...)
-		sent.away, sent.unknown = reply.Away, reply.Unknown
+		sent.away, sent.unknown, sent.quiet = reply.Away, reply.Unknown, reply.Quiet
 	}
 	return sent, nil
 }
@@ -645,6 +686,7 @@ type posted struct {
 	warnings []string
 	away     []string
 	unknown  []string
+	quiet    []string
 }
 
 type postReply struct {
@@ -652,6 +694,7 @@ type postReply struct {
 	Warnings []string `json:"warnings"`
 	Away     []string `json:"away"`
 	Unknown  []string `json:"unknown"`
+	Quiet    []string `json:"quiet"`
 }
 
 func (s *session) post(ctx context.Context, room, content string) (out postReply, err error) {
@@ -661,9 +704,10 @@ func (s *session) post(ctx context.Context, room, content string) (out postReply
 	return out, err
 }
 
-// addressed puts mentions where they keep the message valid: after a status
-// verb, otherwise in front so a stray "word:" reads as prose.
-func addressed(text string, mentions []string) string {
+// addressed adds the mentions text lacks. Only a leading "verb:" may act on the
+// board: the grammar also takes a bare verb, and then "lock down the API" would
+// lock a file called down.
+func addressed(text string, mentions []string, first bool) string {
 	var missing []string
 	lower := strings.ToLower(text)
 	for _, m := range mentions {
@@ -671,14 +715,18 @@ func addressed(text string, mentions []string) string {
 			missing = append(missing, m)
 		}
 	}
-	if len(missing) == 0 {
-		return text
-	}
 	tag := strings.Join(missing, " ")
-	if p, err := grammar.ParseAndValidate(text); err == nil && p.Verb != "note" {
-		return text + " " + tag
+	word, _, _ := strings.Cut(strings.Join(strings.Fields(text), " "), " ")
+	p, err := grammar.ParseAndValidate(text)
+	switch verb := err == nil && p.Verb != "note"; {
+	case verb && first && (strings.HasSuffix(word, ":") || p.IsSlice && word == "%*%"):
+		return strings.TrimSpace(text + " " + tag)
+	case tag != "":
+		return tag + " " + text
+	case verb || err != nil:
+		return "note: " + text
 	}
-	return tag + " " + text
+	return text
 }
 
 // splitWords cuts text into parts of at most max words, keeping the line breaks
@@ -781,7 +829,7 @@ func formatEvents(events []event) string {
 			b.WriteByte('\n')
 		}
 		// Continuation lines are quoted so a message cannot forge a header line.
-		content := quoteLines.Replace(e.Content)
+		content := quote(e.Content)
 		at := strings.TrimPrefix(e.CreatedAt.Local().Format("01-02 15:04"), today)
 		fmt.Fprintf(&b, "[#%d %s @%s] %s", e.ID, at, e.ActorID, content)
 	}

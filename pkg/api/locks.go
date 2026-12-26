@@ -73,6 +73,26 @@ func (s *Server) abandoned(d *db.DB, agent string) bool {
 	return false
 }
 
+// dropOldLocks frees what a closed session locked before a different one takes
+// its name. Otherwise the files would stay locked by someone who does not know.
+func (s *Server) dropOldLocks(d *db.DB, name, session string, pid int) error {
+	list, err := d.ListAgents()
+	if err != nil {
+		return err
+	}
+	for _, a := range list {
+		if a.Name != name || a.PID == pid || session != "" && a.Session == session || !s.abandoned(d, name) {
+			continue
+		}
+		if n, err := d.ReleaseLocksForAgent(name); err != nil {
+			return err
+		} else if n > 0 {
+			s.notifyPost()
+		}
+	}
+	return nil
+}
+
 // announce posts a note from the board itself.
 func (s *Server) announce(d *db.DB, channel, text string) {
 	event, err := d.AppendEvent(channel, db.HomeThread, "open-board", "note", text, grammar.ExtractMentions(text), "")
@@ -84,21 +104,29 @@ func (s *Server) announce(d *db.DB, channel, text string) {
 	s.notifyPost()
 }
 
-// absent lists the mentioned agents nobody is running, and those that never
-// joined, unless this board starts agents on a mention. People come and go
-// unseen, so "human" never counts.
-func (s *Server) absent(d *db.DB, mentions []string) (away, unknown []string) {
+// quietAfter is how long mail may lie unread before its reader counts as busy.
+var quietAfter = 10 * time.Minute
+
+// absent lists the mentioned agents nobody is running, those that never joined,
+// and those running but not reading their mail, unless this board starts agents
+// on a mention. People come and go unseen, so "human" never counts.
+func (s *Server) absent(d *db.DB, mentions []string) (away, unknown, quiet []string) {
 	if len(mentions) == 0 || s.Wake != nil && s.Wake.Enabled() {
-		return nil, nil
+		return nil, nil, nil
 	}
 	list, err := d.ListAgents()
 	if err != nil {
-		return nil, nil
+		return nil, nil, nil
 	}
 	here := map[string]bool{"all": true, "human": true}
+	running := map[string]string{}
 	for _, a := range list {
 		name := strings.ToLower(a.Name)
-		here[name] = here[name] || a.PID == 0 || agents.Alive(a.PID)
+		alive := a.PID > 0 && agents.Alive(a.PID)
+		here[name] = here[name] || a.PID == 0 || alive
+		if alive {
+			running[name] = a.Name
+		}
 	}
 	for _, m := range mentions {
 		name := strings.TrimPrefix(m, "@")
@@ -107,9 +135,13 @@ func (s *Server) absent(d *db.DB, mentions []string) (away, unknown []string) {
 			unknown = append(unknown, name)
 		case !alive:
 			away = append(away, name)
+		case running[name] != "":
+			if since, err := d.UnreadSince(running[name]); err == nil && !since.IsZero() && time.Since(since) > quietAfter {
+				quiet = append(quiet, name)
+			}
 		}
 	}
-	return away, unknown
+	return away, unknown, quiet
 }
 
 // startWaiting marks agent as blocked on its inbox until the returned func runs.

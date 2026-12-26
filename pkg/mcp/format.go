@@ -15,6 +15,7 @@ const (
 	maxOffline    = 10
 	maxThreads    = 20
 	recentlyAlive = 24 * time.Hour
+	staleMail     = 10 * time.Minute
 )
 
 type agentRow struct {
@@ -23,6 +24,9 @@ type agentRow struct {
 	LastSeen time.Time `json:"last_seen"`
 	Alive    *bool     `json:"alive,omitempty"`
 	Waiting  bool      `json:"waiting"`
+	Folder   string    `json:"folder"`
+
+	UnreadSince time.Time `json:"unread_since"`
 }
 
 // here reports whether the agent is running, or was seen lately if that is all
@@ -65,12 +69,12 @@ func (t taskRow) line() string {
 	if t.LeaseUntil != nil && open {
 		s += " until " + t.LeaseUntil.Local().Format("15:04")
 	}
-	s += ": " + quoteLines.Replace(t.Title)
+	s += ": " + quote(t.Title)
 	if t.DependsOn != "" {
 		s += " (after " + t.DependsOn + ")"
 	}
 	if t.Contract != "" && open {
-		s += " | contract: " + quoteLines.Replace(t.Contract)
+		s += " | contract: " + quote(t.Contract)
 	}
 	return s
 }
@@ -89,11 +93,17 @@ func formatAgents(agents []agentRow, me string, now time.Time) string {
 			offline = append(offline, "@"+a.Name)
 			continue
 		}
-		if a.Waiting {
-			lines = append(lines, "@"+a.Name+" waiting for a message")
-			continue
+		line := "@" + a.Name + " waiting for a message"
+		if !a.Waiting {
+			line = fmt.Sprintf("@%s %s, seen %s ago", a.Name, a.State, shortAge(idle))
 		}
-		lines = append(lines, fmt.Sprintf("@%s %s, seen %s ago", a.Name, a.State, shortAge(idle)))
+		if a.Folder != "" {
+			line += ", in " + quote(a.Folder)
+		}
+		if unread := now.Sub(a.UnreadSince); !a.UnreadSince.IsZero() && unread > staleMail {
+			line += ", mail unread for " + shortAge(unread)
+		}
+		lines = append(lines, line)
 	}
 	if n := len(offline); n > 0 {
 		if n > maxOffline {
@@ -146,9 +156,9 @@ func (s *session) formatLocks(locks []lockRow) string {
 		if rel, err := filepath.Rel(here, path); s.c.PID > 0 && err == nil && filepath.IsLocal(rel) {
 			path = rel
 		}
-		lines[i] = "locked " + path + " @" + l.Agent
+		lines[i] = "locked " + quote(path) + " @" + l.Agent
 		if l.Task != "" {
-			lines[i] += " (" + l.Task + ")"
+			lines[i] += " (" + quote(l.Task) + ")"
 		}
 	}
 	return strings.Join(lines, "\n")

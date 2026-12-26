@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -425,6 +426,7 @@ func (s *session) initialize(ctx context.Context, raw json.RawMessage) map[strin
 		regCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		_ = s.c.call(regCtx, http.MethodPost, "/api/agents", map[string]any{
 			"name": agent, "caps": "chat,mcp", "pid": s.c.PID, "session": s.c.Session, "host_pid": s.c.HostPID,
+			"folder": s.folder(),
 		}, nil)
 		cancel()
 	}
@@ -435,6 +437,16 @@ func (s *session) initialize(ctx context.Context, raw json.RawMessage) map[strin
 		"serverInfo":      map[string]any{"name": "open-board", "title": "Open-Board", "version": ServerVersion},
 		"instructions":    instructions(s.me()),
 	}
+}
+
+// folder names where the session works, so that others can tell two sessions of
+// one app apart. The path would be of no use to them.
+func (s *session) folder() string {
+	dir, err := os.Getwd()
+	if s.c.PID == 0 || err != nil {
+		return ""
+	}
+	return filepath.Base(dir)
 }
 
 // freeName keeps two sessions of one app apart: sharing a name would share a
