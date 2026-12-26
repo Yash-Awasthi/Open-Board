@@ -34,9 +34,9 @@ func (s *Server) claimNext(ctx context.Context, d *db.DB, want nextTask) (*db.Ta
 			return nil, err // nobody is left to do the work
 		}
 		signal := s.postSignal()
-		t, err := tryNext(d, want)
+		t, err := s.tryNext(d, want)
 		if isNoTask(err) && s.requeueAbandoned(d, "", want.agent) {
-			t, err = tryNext(d, want)
+			t, err = s.tryNext(d, want)
 		}
 		remaining := time.Until(deadline)
 		if t != nil || err != nil && !isNoTask(err) || remaining <= 0 {
@@ -91,7 +91,38 @@ func isNoTask(err error) bool {
 	return errors.As(err, &be) && be.code == http.StatusNotFound
 }
 
-func tryNext(d *db.DB, want nextTask) (*db.Task, error) {
+// claim takes a task for agent. If it was offered to them, its owner is told
+// that it is theirs now.
+func (s *Server) claim(d *db.DB, taskID, agent string, lease int) (*db.Task, error) {
+	before, err := d.GetTask(taskID)
+	if err != nil {
+		return nil, err
+	}
+	t, err := d.ClaimTask(taskID, agent, lease)
+	if err != nil {
+		return nil, err
+	}
+	if old := before.Owner; before.Offered != "" && t.Offered == "" && old != nil && *old != agent {
+		s.tell(d, t.Channel, t, *old, agent, "note", fmt.Sprintf("note: @%s I took over %s", *old, t.ID), map[string]any{})
+	}
+	return t, nil
+}
+
+func (s *Server) tryNext(d *db.DB, want nextTask) (*db.Task, error) {
+	offers, err := d.OfferedTo(want.agent)
+	if err != nil {
+		return nil, err
+	}
+	for _, t := range offers {
+		if want.thread != "" && t.Thread != want.thread {
+			continue
+		}
+		if claimed, err := s.claim(d, t.ID, want.agent, want.lease); err == nil {
+			return claimed, nil
+		} else if !errors.Is(err, db.ErrTaskTaken) && !errors.Is(err, db.ErrTaskBlocked) {
+			return nil, err
+		}
+	}
 	list, err := d.ListTasks(want.thread, db.StateQueued)
 	if err != nil {
 		return nil, err
@@ -187,6 +218,19 @@ func (s *Server) handleTaskRelease(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if to != "" && to != req.Agent && s.present(d, to) {
+		t, err := d.OfferTask(req.TaskID, req.Agent, to)
+		if err != nil {
+			writeBoardErr(w, err)
+			return
+		}
+		s.changed(w, d, channel, t, to, req, "stuck", "stuck: "+t.ID+" offered to @"+to+", who takes it over by claiming it or declines with release")
+		return
+	}
+	if t, err := d.DeclineTask(req.TaskID, req.Agent); err == nil {
+		s.changed(w, d, channel, t, *t.Owner, req, "stuck", "stuck: "+t.ID+" declined, so it is still with @"+*t.Owner)
+		return
+	}
 	t, err := d.ReleaseTask(req.TaskID, req.Agent, to)
 	if err != nil {
 		writeBoardErr(w, err)
@@ -208,6 +252,9 @@ type noteRequest struct {
 	Agent   string `json:"agent"`
 	For     string `json:"for"`
 	Note    string `json:"note"`
+	// Version is the one the agent last saw, to refuse a decision that others
+	// have overtaken; 0 skips the check.
+	Version int64 `json:"version"`
 }
 
 func decodeNote(w http.ResponseWriter, r *http.Request) (req noteRequest, to string, ok bool) {
@@ -244,19 +291,22 @@ func (s *Server) changed(w http.ResponseWriter, d *db.DB, channel string, t *db.
 // stillHere is how long an agent without a known process counts as present.
 const stillHere = 10 * time.Minute
 
+func (s *Server) present(d *db.DB, name string) bool {
+	a, err := d.GetAgent(name)
+	return err == nil && (a.PID > 0 && agents.Alive(a.PID) || a.PID <= 0 && time.Since(a.LastSeen) < stillHere)
+}
+
 // reopen puts a closed task back in the queue. Unless it is for someone, it goes
 // to whoever did it while they are still here: they know the work.
-func (s *Server) reopen(d *db.DB, taskID, actor, to string) (*db.Task, error) {
+func (s *Server) reopen(d *db.DB, taskID, actor, to string, version int64) (*db.Task, error) {
 	t, err := d.GetTask(taskID)
 	if err != nil {
 		return nil, err
 	}
-	if to == "" && t.Owner != nil && *t.Owner != actor {
-		if a, err := d.GetAgent(*t.Owner); err == nil && (a.PID > 0 && agents.Alive(a.PID) || a.PID <= 0 && time.Since(a.LastSeen) < stillHere) {
-			to = a.Name
-		}
+	if to == "" && t.Owner != nil && *t.Owner != actor && s.present(d, *t.Owner) {
+		to = *t.Owner
 	}
-	return d.ReopenTask(taskID, to)
+	return d.ReopenTask(taskID, to, version)
 }
 
 func (s *Server) handleTaskReopen(w http.ResponseWriter, r *http.Request) {
@@ -271,7 +321,7 @@ func (s *Server) handleTaskReopen(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	t, err := s.reopen(d, req.TaskID, req.Agent, to)
+	t, err := s.reopen(d, req.TaskID, req.Agent, to, req.Version)
 	if err != nil {
 		writeBoardErr(w, err)
 		return
@@ -297,7 +347,7 @@ func (s *Server) handleTaskCancel(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	t, err := d.CancelTask(req.TaskID)
+	t, err := d.CancelTask(req.TaskID, req.Version)
 	if err != nil {
 		writeBoardErr(w, err)
 		return

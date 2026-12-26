@@ -33,6 +33,7 @@ var (
 	ErrTaskNotOwned = errors.New("task is not yours")
 	ErrTaskExists   = errors.New("task already exists")
 	ErrTaskState    = errors.New("not possible for this task")
+	ErrTaskChanged  = errors.New("the task changed since you last saw it")
 	ErrPaused       = errors.New("the board is paused: no task is handed out until someone runs ob resume")
 )
 
@@ -69,6 +70,10 @@ type Task struct {
 	Assignee string `json:"assignee,omitempty"`
 	// Project is the repository it was added from, such as owner/repo.
 	Project string `json:"project,omitempty"`
+	// Offered is whom its owner wants to hand it to. It changes hands when they claim it.
+	Offered string `json:"offered,omitempty"`
+	// Version grows when the task changes hands, opens, closes or is redefined.
+	Version int64 `json:"version"`
 	// WaitingOn lists the unfinished tasks a queued one depends on; see FillWaiting.
 	WaitingOn []string `json:"waiting_on,omitempty"`
 }
@@ -229,6 +234,13 @@ func (d *DB) migrate() error {
 	}
 	if version >= 2 && version < 6 && d.tableExists("tasks") {
 		if _, err := tx.Exec(`ALTER TABLE tasks ADD COLUMN lost INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return err
+		}
+	}
+	if version >= 2 && version < 7 && d.tableExists("tasks") {
+		if _, err := tx.Exec(`
+			ALTER TABLE tasks ADD COLUMN offered TEXT NOT NULL DEFAULT '';
+			ALTER TABLE tasks ADD COLUMN version INTEGER NOT NULL DEFAULT 1;`); err != nil {
 			return err
 		}
 	}
@@ -698,6 +710,7 @@ func (d *DB) UpsertTask(id, channel, thread, title, contract, caps, dependsOn st
 			contract_interface = excluded.contract_interface,
 			required_caps = excluded.required_caps,
 			depends_on = excluded.depends_on,
+			version = tasks.version + 1,
 			updated_at = excluded.updated_at
 	`, id, channel, thread, title, contract, caps, dependsOn, now, now)
 	if err != nil {
@@ -706,7 +719,7 @@ func (d *DB) UpsertTask(id, channel, thread, title, contract, caps, dependsOn st
 	return d.GetTask(id)
 }
 
-const taskColumns = `id, channel, thread, title, contract_interface, required_caps, depends_on, state, owner, lease_until, created_at, updated_at, priority, assignee, project`
+const taskColumns = `id, channel, thread, title, contract_interface, required_caps, depends_on, state, owner, lease_until, created_at, updated_at, priority, assignee, project, offered, version`
 
 func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 	var (
@@ -717,7 +730,7 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		updatedAt  int64
 	)
 	err := row.Scan(&t.ID, &t.Channel, &t.Thread, &t.Title, &t.ContractInterface, &t.RequiredCaps, &t.DependsOn,
-		&t.State, &owner, &leaseUntil, &createdAt, &updatedAt, &t.Priority, &t.Assignee, &t.Project)
+		&t.State, &owner, &leaseUntil, &createdAt, &updatedAt, &t.Priority, &t.Assignee, &t.Project, &t.Offered, &t.Version)
 	if err != nil {
 		return Task{}, err
 	}
@@ -799,6 +812,10 @@ func (d *DB) listTasks(thread, state, order string) ([]Task, error) {
 	}
 	q += order
 
+	return d.queryTasks(q, args...)
+}
+
+func (d *DB) queryTasks(q string, args ...any) ([]Task, error) {
 	rows, err := d.conn.Query(q, args...)
 	if err != nil {
 		return nil, err
@@ -884,7 +901,7 @@ func (d *DB) TaskNotes(t *Task, limit int) ([]Event, error) {
 // anyone when that is empty.
 func (d *DB) ReleaseTask(taskID, agent, assignee string) (*Task, error) {
 	res, err := d.conn.Exec(`
-		UPDATE tasks SET state = ?, owner = NULL, lease_until = NULL, assignee = ?, updated_at = ?, lost = 0
+		UPDATE tasks SET state = ?, owner = NULL, lease_until = NULL, assignee = ?, updated_at = ?, lost = 0, offered = '', version = version + 1
 		WHERE id = ? AND owner = ? AND state IN (?, ?)
 	`, StateQueued, assignee, nowMS(), taskID, agent, StateClaimed, StateWorking)
 	if err != nil {
@@ -903,6 +920,7 @@ const MaxLost = 3
 // dropTask is the SET clause that takes a task from a holder that vanished. Its
 // one argument is the time.
 var dropTask = fmt.Sprintf(`state = CASE WHEN lost + 1 >= %d THEN 'failed' ELSE 'queued' END,
+	assignee = CASE WHEN offered <> '' THEN offered ELSE assignee END, offered = '', version = version + 1,
 	lost = lost + 1, owner = NULL, lease_until = NULL, updated_at = ?`, MaxLost)
 
 // DropTask takes a task from a holder that vanished.
@@ -918,18 +936,49 @@ func (d *DB) DropTask(taskID, agent string) (*Task, error) {
 	return d.GetTask(taskID)
 }
 
-// CancelTask closes an open task as failed. It keeps the owner, who has to be told.
-func (d *DB) CancelTask(taskID string) (*Task, error) {
-	return d.move(taskID, `state = 'failed', lease_until = NULL`, "NOT "+closedTask)
+// CancelTask closes an open task as failed. It keeps the owner, who has to be
+// told. Like ReopenTask it refuses a task that is no longer at version, unless
+// that is 0.
+func (d *DB) CancelTask(taskID string, version int64) (*Task, error) {
+	return d.move(taskID, version, `state = 'failed', lease_until = NULL, offered = ''`, "NOT "+closedTask)
 }
 
 // ReopenTask puts a closed task back in the queue, for assignee or for anyone.
-func (d *DB) ReopenTask(taskID, assignee string) (*Task, error) {
-	return d.move(taskID, `state = 'queued', owner = NULL, lease_until = NULL, lost = 0, assignee = ?`, closedTask, assignee)
+func (d *DB) ReopenTask(taskID, assignee string, version int64) (*Task, error) {
+	return d.move(taskID, version, `state = 'queued', owner = NULL, lease_until = NULL, lost = 0, assignee = ?`, closedTask, assignee)
 }
 
-func (d *DB) move(taskID, set, when string, args ...any) (*Task, error) {
-	res, err := d.conn.Exec(`UPDATE tasks SET `+set+`, updated_at = ? WHERE id = ? AND `+when, append(args, nowMS(), taskID)...)
+const heldTask = `state IN ('claimed', 'working')`
+
+// OfferTask lets to take over a task that agent holds. agent keeps it until then.
+func (d *DB) OfferTask(taskID, agent, to string) (*Task, error) {
+	return d.handOver(taskID, `offered = ?`, `owner = ?`, to, agent)
+}
+
+// DeclineTask refuses an offer; the owner keeps the task.
+func (d *DB) DeclineTask(taskID, agent string) (*Task, error) {
+	return d.handOver(taskID, `offered = ''`, `offered = ?`, agent)
+}
+
+func (d *DB) handOver(taskID, set, when string, args ...any) (*Task, error) {
+	res, err := d.conn.Exec(`UPDATE tasks SET `+set+`, version = version + 1 WHERE `+when+` AND id = ? AND `+heldTask, append(args, taskID)...)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return nil, d.notYours(taskID)
+	}
+	return d.GetTask(taskID)
+}
+
+// OfferedTo lists the tasks that agent may take over.
+func (d *DB) OfferedTo(agent string) ([]Task, error) {
+	return d.queryTasks(`SELECT `+taskColumns+` FROM tasks WHERE offered = ? AND `+heldTask+` ORDER BY priority, created_at`, agent)
+}
+
+func (d *DB) move(taskID string, version int64, set, when string, args ...any) (*Task, error) {
+	res, err := d.conn.Exec(`UPDATE tasks SET `+set+`, version = version + 1, updated_at = ? WHERE id = ? AND ? IN (0, version) AND `+when,
+		append(args, nowMS(), taskID, version)...)
 	if err != nil {
 		return nil, err
 	}
@@ -938,6 +987,13 @@ func (d *DB) move(taskID, set, when string, args ...any) (*Task, error) {
 		return nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
+		if version != 0 && t.Version != version {
+			now := t.State
+			if t.Owner != nil {
+				now += " by @" + *t.Owner
+			}
+			return nil, fmt.Errorf("%w: it is %s; repeat this if you still want it", ErrTaskChanged, now)
+		}
 		return nil, fmt.Errorf("%w: it is %s", ErrTaskState, t.State)
 	}
 	return t, nil
@@ -976,21 +1032,7 @@ func (d *DB) SetPaused(on bool) error {
 
 // ExpiringTasks lists held tasks whose lease ends before the given time.
 func (d *DB) ExpiringTasks(before time.Time) ([]Task, error) {
-	rows, err := d.conn.Query(`SELECT `+taskColumns+` FROM tasks WHERE state IN (?, ?) AND lease_until < ?`,
-		StateClaimed, StateWorking, before.UnixMilli())
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []Task
-	for rows.Next() {
-		t, err := scanTask(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, t)
-	}
-	return out, rows.Err()
+	return d.queryTasks(`SELECT `+taskColumns+` FROM tasks WHERE `+heldTask+` AND lease_until < ?`, before.UnixMilli())
 }
 
 // ExtendLease moves the end of a lease without counting as news about the task.
@@ -1014,12 +1056,12 @@ func (d *DB) ClaimTask(taskID, agent string, leaseSeconds int) (*Task, error) {
 	defer tx.Rollback()
 
 	var (
-		state, dependsOn string
-		owner            sql.NullString
-		leaseUntil       sql.NullInt64
+		state, dependsOn, offered string
+		owner                     sql.NullString
+		leaseUntil                sql.NullInt64
 	)
-	err = tx.QueryRow(`SELECT state, COALESCE(owner, ''), COALESCE(lease_until, 0), depends_on FROM tasks WHERE id = ?`, taskID).
-		Scan(&state, &owner, &leaseUntil, &dependsOn)
+	err = tx.QueryRow(`SELECT state, COALESCE(owner, ''), COALESCE(lease_until, 0), depends_on, offered FROM tasks WHERE id = ?`, taskID).
+		Scan(&state, &owner, &leaseUntil, &dependsOn, &offered)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrTaskNotFound
 	}
@@ -1029,7 +1071,8 @@ func (d *DB) ClaimTask(taskID, agent string, leaseSeconds int) (*Task, error) {
 
 	now := nowMS()
 	live := leaseUntil.Int64 > now && (state == StateClaimed || state == StateWorking)
-	if live && (!owner.Valid || owner.String != agent) {
+	takeover := live && offered != "" && strings.EqualFold(offered, agent)
+	if live && !takeover && (!owner.Valid || owner.String != agent) {
 		return nil, ErrTaskTaken
 	}
 	if state == StateDone {
@@ -1054,9 +1097,16 @@ func (d *DB) ClaimTask(taskID, agent string, leaseSeconds int) (*Task, error) {
 
 	expires := now + int64(leaseSeconds)*1000
 	if _, err := tx.Exec(`
-		UPDATE tasks SET state = ?, owner = ?, lease_until = ?, updated_at = ? WHERE id = ?
-	`, StateClaimed, agent, expires, now, taskID); err != nil {
+		UPDATE tasks SET state = ?, version = version + (owner IS NOT ? OR NOT ?), owner = ?, lease_until = ?, updated_at = ?,
+			offered = CASE WHEN ? THEN '' ELSE offered END WHERE id = ?
+	`, StateClaimed, agent, live, agent, expires, now, takeover || !live, taskID); err != nil {
 		return nil, err
+	}
+	if takeover {
+		// What was locked for the task goes with it.
+		if _, err := tx.Exec(`UPDATE file_locks SET owner_agent = ? WHERE owner_task = ? AND owner_agent = ?`, agent, taskID, owner.String); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -1103,7 +1153,7 @@ func (d *DB) SetTaskState(taskID, agent, state string) (*Task, error) {
 		return nil, d.notYours(taskID)
 	}
 	if state == StateFailed {
-		if _, err := d.conn.Exec(`UPDATE tasks SET lease_until = NULL WHERE id = ?`, taskID); err != nil {
+		if _, err := d.conn.Exec(`UPDATE tasks SET lease_until = NULL, offered = '', version = version + 1 WHERE id = ?`, taskID); err != nil {
 			return nil, err
 		}
 	}
@@ -1118,9 +1168,9 @@ func (d *DB) CompleteTask(taskID, agent string, force bool) (*Task, error) {
 		err error
 	)
 	if force {
-		res, err = d.conn.Exec(`UPDATE tasks SET state = ?, lease_until = NULL, updated_at = ? WHERE id = ?`, StateDone, now, taskID)
+		res, err = d.conn.Exec(`UPDATE tasks SET state = ?, lease_until = NULL, offered = '', version = version + 1, updated_at = ? WHERE id = ?`, StateDone, now, taskID)
 	} else {
-		res, err = d.conn.Exec(`UPDATE tasks SET state = ?, lease_until = NULL, updated_at = ? WHERE id = ? AND owner = ? AND state IN (?, ?)`,
+		res, err = d.conn.Exec(`UPDATE tasks SET state = ?, lease_until = NULL, offered = '', version = version + 1, updated_at = ? WHERE id = ? AND owner = ? AND state IN (?, ?)`,
 			StateDone, now, taskID, agent, StateClaimed, StateWorking)
 	}
 	if err != nil {
@@ -1204,7 +1254,7 @@ func (d *DB) ForceRequeueTask(taskID string) (*Task, error) {
 		return nil, ErrTaskNotFound
 	}
 	res, err := d.conn.Exec(`
-		UPDATE tasks SET state = ?, owner = NULL, lease_until = NULL, updated_at = ?, lost = 0
+		UPDATE tasks SET state = ?, owner = NULL, lease_until = NULL, updated_at = ?, lost = 0, offered = '', version = version + 1
 		WHERE id = ?
 	`, StateQueued, nowMS(), taskID)
 	if err != nil {
@@ -1464,6 +1514,25 @@ func (d *DB) Unread(agent string, direct bool) ([]ThreadUnread, error) {
 	return out, rows.Err()
 }
 
+// Cursors returns how far each agent has read a thread.
+func (d *DB) Cursors(thread string) (map[string]int64, error) {
+	rows, err := d.conn.Query(`SELECT agent_name, cursor_index FROM agent_cursors WHERE thread = ?`, thread)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var name string
+		var at int64
+		if err := rows.Scan(&name, &at); err != nil {
+			return nil, err
+		}
+		out[name] = at
+	}
+	return out, rows.Err()
+}
+
 // UnreadSince returns when the oldest unread message naming agent was posted,
 // or the zero time.
 func (d *DB) UnreadSince(agent string) (time.Time, error) {
@@ -1514,7 +1583,9 @@ CREATE TABLE IF NOT EXISTS tasks (
 	priority INTEGER NOT NULL DEFAULT 2,
 	assignee TEXT NOT NULL DEFAULT '',
 	project TEXT NOT NULL DEFAULT '',
-	lost INTEGER NOT NULL DEFAULT 0
+	lost INTEGER NOT NULL DEFAULT 0,
+	offered TEXT NOT NULL DEFAULT '',
+	version INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS settings (

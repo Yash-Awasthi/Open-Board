@@ -27,15 +27,18 @@ func TestFindSession(t *testing.T) {
 		id    string
 		hosts []int
 		want  string
+		app   string
 	}{
-		{[]Session{a, b, d}, "s4", []int{7}, "d"},      // the id wins over the process
-		{[]Session{a, d}, "new", []int{7}, "a"},        // after /clear
-		{[]Session{a, b}, "s2", []int{3, 7}, "b"},      // the other is spoken for
-		{[]Session{b, c}, "s2", []int{3, 7}, ""},       // either could be it
-		{[]Session{d}, "s2", []int{3, 7}, ""},          // another app
-		{[]Session{{"e", "", 0}}, "", []int{0, 1}, ""}, // a person at the command line
+		{[]Session{a, b, d}, "s4", []int{7}, "d", ""},      // the id wins over the process
+		{[]Session{a, d}, "new", []int{7}, "a", ""},        // after /clear
+		{[]Session{a, b}, "s2", []int{3, 7}, "b", ""},      // the other is spoken for
+		{[]Session{b, c}, "s2", []int{3, 7}, "", ""},       // either could be it
+		{[]Session{d}, "s2", []int{3, 7}, "", ""},          // another app
+		{[]Session{{"e", "", 0}}, "", []int{0, 1}, "", ""}, // a person at the command line
+		{[]Session{{"cursor", "", 5}, d}, "s2", []int{3}, "cursor", "cursor"},
+		{[]Session{{"cursor", "", 5}, {"cursor-2", "", 6}}, "s2", []int{3}, "", "cursor"},
 	} {
-		if got := FindSession(tc.list, tc.id, tc.hosts); got != tc.want {
+		if got := FindSession(tc.list, tc.id, tc.hosts, tc.app); got != tc.want {
 			t.Errorf("%+v: %q", tc, got)
 		}
 	}

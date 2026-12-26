@@ -38,6 +38,7 @@ type Env struct {
 	Home         string // user home directory
 	AppData      string // Windows %APPDATA%, elsewhere $XDG_CONFIG_HOME or ~/.config
 	LocalAppData string // Windows %LOCALAPPDATA%, elsewhere the same as AppData
+	Documents    string // the user's documents, which Windows may keep elsewhere
 }
 
 // SystemEnv reads the current machine.
@@ -54,7 +55,7 @@ func SystemEnv() Env {
 	if goos != "windows" || local == "" {
 		local = appData
 	}
-	return Env{GOOS: goos, Home: home, AppData: appData, LocalAppData: local}
+	return Env{GOOS: goos, Home: home, AppData: appData, LocalAppData: local, Documents: documents(home)}
 }
 
 // Client is one MCP-capable app and the file it reads servers from.
@@ -203,6 +204,11 @@ func Clients() []Client {
 			ID: "copilot-cli", Name: "GitHub Copilot CLI", Docs: "https://docs.github.com/copilot/how-tos/use-copilot-agents/use-copilot-cli",
 			Format: FormatCopilot, Path: homePath(".copilot", "mcp-config.json"),
 			Markers: []func(Env) string{homePath(".copilot"), localPath("copilot")},
+		},
+		{
+			ID: "kiro", Name: "Kiro", Docs: "https://kiro.dev/docs/mcp/configuration/",
+			Format: FormatMcpServers, Path: homePath(".kiro", "settings", "mcp.json"),
+			Markers: []func(Env) string{homePath(".kiro")},
 		},
 		{
 			ID: "cline", Name: "Cline (VS Code)", Docs: "https://docs.cline.bot/mcp/configuring-mcp-servers",

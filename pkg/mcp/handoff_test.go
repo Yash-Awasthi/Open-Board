@@ -19,19 +19,22 @@ func TestReleasedTaskCarriesItsNotes(t *testing.T) {
 	}
 	task(alpha, map[string]any{"op": "working", "id": "chat.T1", "note": "lexer done"})
 	got := task(alpha, map[string]any{"op": "release", "id": "chat.T1", "to": "@beta", "note": "left: the tests"})
-	if got != "chat.T1 queued: parse (for @beta)" {
-		t.Fatalf("release: %q", got)
+	if !strings.HasPrefix(got, "chat.T1 working @alpha") || !strings.HasSuffix(got, ": parse (offered to @beta)") {
+		t.Fatalf("alpha keeps it until beta takes it: %q", got)
 	}
-	if got := say(beta, "board_status", map[string]any{}); strings.Contains(got, "locked") {
-		t.Fatalf("a released task keeps no locks: %q", got)
-	}
-	if got := say(beta, "chat_read", map[string]any{}); !strings.Contains(got, "chat.T1 released to @beta: left: the tests") {
+	if got := say(beta, "chat_read", map[string]any{}); !strings.Contains(got, "chat.T1 offered to @beta") || !strings.Contains(got, "left: the tests") {
 		t.Fatalf("beta should be told: %q", got)
 	}
-	if got := fails(alpha, "board_task", map[string]any{"op": "claim"}); !strings.Contains(got, "1 meant for someone else") {
-		t.Fatalf("alpha claims beta's task: %q", got)
+	if got := say(beta, "board_status", map[string]any{}); !strings.Contains(got, "x.go @alpha (chat.T1)") {
+		t.Fatalf("and keeps its locks: %q", got)
 	}
 	got = task(beta, map[string]any{"op": "claim"})
+	if got := say(beta, "board_status", map[string]any{}); !strings.Contains(got, "x.go @beta (chat.T1)") {
+		t.Fatalf("they change hands with the task: %q", got)
+	}
+	if got := say(alpha, "chat_read", map[string]any{}); !strings.Contains(got, "I took over chat.T1") {
+		t.Fatalf("alpha should be told: %q", got)
+	}
 	for _, want := range []string{"chat.T1 claimed @beta", "@alpha] working: chat.T1 lexer done", "left: the tests"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("claim lacks %q: %q", want, got)
@@ -89,6 +92,9 @@ func TestCancelledTaskStopsItsHolder(t *testing.T) {
 	say(beta, "board_task", map[string]any{"op": "claim"})
 	say(beta, "board_lock", map[string]any{"paths": []string{"x.go"}, "task": "chat.T1"})
 	cancel := map[string]any{"op": "cancel", "id": "chat.T1", "note": "not needed"}
+	if got := fails(alpha, "board_task", cancel); !strings.Contains(got, "it is claimed by @beta") {
+		t.Fatalf("alpha last saw it free: %q", got)
+	}
 	if got := say(alpha, "board_task", cancel); !strings.HasPrefix(got, "chat.T1 failed") {
 		t.Fatalf("cancel: %q", got)
 	}
@@ -106,6 +112,37 @@ func TestCancelledTaskStopsItsHolder(t *testing.T) {
 	}
 	if got := fails(alpha, "board_task", map[string]any{"op": "cancel", "id": "nope"}); !strings.Contains(got, "not found") {
 		t.Fatalf("unknown task: %q", got)
+	}
+}
+
+func TestDeclinedAndAbsentHandoffs(t *testing.T) {
+	ts := realBroker(t)
+	alpha, beta := startAgent(t, ts.URL, "alpha"), startApp(t, ts.URL, "beta", "claude-code")
+	task := func(a *agent, args map[string]any) string { return say(a, "board_task", args) }
+	offer := map[string]any{"op": "release", "id": "chat.T1", "to": "beta"}
+
+	task(alpha, map[string]any{"op": "add", "title": "parse"})
+	task(alpha, map[string]any{"op": "claim"})
+	task(alpha, offer)
+	if got := task(beta, map[string]any{"op": "release", "id": "chat.T1", "note": "no time"}); !strings.Contains(got, "claimed @alpha") || strings.Contains(got, "offered") {
+		t.Fatalf("decline: %q", got)
+	}
+	if got := say(alpha, "chat_read", map[string]any{}); !strings.Contains(got, "declined, so it is still with @alpha: no time") {
+		t.Fatalf("alpha should be told: %q", got)
+	}
+	if got := fails(beta, "board_task", map[string]any{"op": "claim", "id": "chat.T1"}); !strings.Contains(got, "held by another") {
+		t.Fatalf("a declined offer is gone: %q", got)
+	}
+	// Finishing it ends an offer too.
+	task(alpha, offer)
+	if got := task(alpha, map[string]any{"op": "done", "id": "chat.T1"}); strings.Contains(got, "offered") {
+		t.Fatalf("done: %q", got)
+	}
+	// Nobody is there to accept, so it waits in the queue.
+	task(alpha, map[string]any{"op": "add", "title": "later"})
+	task(alpha, map[string]any{"op": "claim"})
+	if got := task(alpha, map[string]any{"op": "release", "id": "chat.T2", "to": "gamma"}); !strings.HasPrefix(got, "chat.T2 queued: later (for @gamma)") {
+		t.Fatalf("to someone absent: %q", got)
 	}
 }
 

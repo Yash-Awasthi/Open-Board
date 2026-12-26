@@ -168,3 +168,44 @@ func (s *Server) handleUnread(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 }
+
+// receipt says how far an agent has read a thread, and up to which message it
+// knows that it has mail.
+type receipt struct {
+	Read int64 `json:"read"`
+	Told int64 `json:"told"`
+}
+
+// handleReceipts reports what each agent has seen of a thread.
+func (s *Server) handleReceipts(w http.ResponseWriter, r *http.Request) {
+	if !requireMethod(w, r, http.MethodGet) {
+		return
+	}
+	channel, d, ok := s.resolve(w, r)
+	if !ok {
+		return
+	}
+	thread := r.URL.Query().Get("thread")
+	if thread == "" {
+		writeErr(w, http.StatusBadRequest, "thread is required")
+		return
+	}
+	cursors, err := d.Cursors(thread)
+	if err != nil {
+		writeBoardErr(w, err)
+		return
+	}
+	list, err := d.ListAgents()
+	if err != nil {
+		writeBoardErr(w, err)
+		return
+	}
+	out := map[string]receipt{}
+	s.notices.mu.Lock()
+	for _, a := range list {
+		key := channel + "/" + a.Name
+		out[a.Name] = receipt{Read: cursors[a.Name], Told: max(s.notices.told[key].id, s.notices.woken[key])}
+	}
+	s.notices.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]any{"receipts": out})
+}

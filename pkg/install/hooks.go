@@ -11,77 +11,6 @@ import (
 	"strings"
 )
 
-// hookSpec is how a client takes hooks. They share the layout of the file.
-type hookSpec struct {
-	name string
-	path []string
-	// groups are the hooks by event, given the program and its arguments.
-	groups func(command string, args []string) map[string][]any
-	// matcher is what PreToolUse must cover.
-	matcher string
-	note    string
-}
-
-func command(timeout int, fields map[string]any) map[string]any {
-	h := map[string]any{"type": "command", "timeout": timeout}
-	maps.Copy(h, fields)
-	return h
-}
-
-func group(matcher string, hook map[string]any) map[string]any {
-	g := map[string]any{"hooks": []any{hook}}
-	if matcher != "" {
-		g["matcher"] = matcher
-	}
-	return g
-}
-
-// What PreToolUse covers: the tools that change files, and the one that stops to
-// ask the user.
-const (
-	claudeTools = "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|AskUserQuestion"
-	codexTools  = "^(Bash|apply_patch)$"
-)
-
-var hookSpecs = map[string]hookSpec{
-	"claude-code": {
-		name: "Claude Code hooks", path: []string{".claude", "settings.json"},
-		matcher: claudeTools,
-		groups: func(program string, args []string) map[string][]any {
-			run := map[string]any{"command": program, "args": append([]string{"hook"}, args...)}
-			wait := command(43200, run)
-			wait["asyncRewake"] = true
-			return map[string][]any{
-				// Waits in the background after each turn and wakes the session on mail.
-				"Stop": {group("", wait)},
-				// Compaction can drop what the agent had claimed from its memory.
-				"SessionStart": {group("compact", command(5, run))},
-				"PreToolUse":   {group(claudeTools, command(5, run))},
-				"PostToolUse":  {group("AskUserQuestion", command(5, run))},
-			}
-		},
-	},
-	"codex": {
-		name: "Codex hooks", path: []string{".codex", "hooks.json"},
-		matcher: codexTools,
-		note:    "Codex skips new hooks until you trust them: run /hooks in it",
-		groups: func(program string, args []string) map[string][]any {
-			// Codex takes one command line. Quotes only where needed: PowerShell would
-			// print a quoted path rather than run it.
-			if strings.ContainsAny(program, " \t") {
-				program = `"` + program + `"`
-			}
-			run := map[string]any{"command": strings.Join(append([]string{program, "hook", "codex"}, args...), " ")}
-			return map[string][]any{
-				// Cannot wake an idle session, only keep a turn from ending on unread mail.
-				"Stop":         {group("", command(5, run))},
-				"SessionStart": {group("compact", command(5, run))},
-				"PreToolUse":   {group(codexTools, command(5, run))},
-			}
-		},
-	},
-}
-
 // HasHooks reports whether ApplyHooks knows the client.
 func HasHooks(client string) bool { return hookSpecs[client].name != "" }
 
@@ -89,33 +18,44 @@ func HasHooks(client string) bool { return hookSpecs[client].name != "" }
 // any, and what is wrong with them.
 func CheckHooks(e Env, client string) (command string, problems []string) {
 	spec := hookSpecs[client]
-	path := filepath.Join(append([]string{e.Home}, spec.path...)...)
+	path := spec.path(e)
 	raw, _, err := readFile(path)
 	if err != nil {
 		return "", []string{err.Error()}
 	}
+	if spec.file != nil {
+		if command = programIn(raw, client); command == "" {
+			return "", nil
+		}
+		if _, err := os.Stat(command); err != nil {
+			problems = append(problems, command+" does not exist")
+		}
+		return command, problems
+	}
 	var doc struct {
-		Hooks map[string][]struct {
-			Matcher string `json:"matcher"`
-			Hooks   []any  `json:"hooks"`
-		} `json:"hooks"`
+		Hooks map[string][]any `json:"hooks"`
 	}
 	if raw = strings.TrimPrefix(raw, "\ufeff"); strings.TrimSpace(raw) != "" {
 		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
 			return "", []string{"cannot parse " + filepath.Base(path) + ": " + err.Error()}
 		}
 	}
-	for _, event := range slices.Sorted(maps.Keys(spec.groups("", nil))) {
+	for _, event := range slices.Sorted(maps.Keys(spec.hooks(e, "", nil))) {
 		found := false
-		for _, group := range doc.Hooks[event] {
-			for _, h := range group.Hooks {
+		for _, entry := range doc.Hooks[event] {
+			group, _ := entry.(map[string]any)
+			list := []any{entry}
+			if !spec.flat {
+				list, _ = group["hooks"].([]any)
+			}
+			for _, h := range list {
 				program := ourProgram(h)
 				if program == "" {
 					continue
 				}
 				found, command = true, program
-				if event == "PreToolUse" && group.Matcher != spec.matcher {
-					problems = append(problems, "PreToolUse covers only "+group.Matcher)
+				if matcher, _ := group["matcher"].(string); event == spec.before && matcher != spec.matcher {
+					problems = append(problems, event+" covers only "+matcher)
 				}
 			}
 		}
@@ -142,14 +82,17 @@ func (c Client) Registered(e Env, name string) bool {
 // them. Hooks that are not ours are left as they are.
 func ApplyHooks(e Env, client, command string, args []string, remove, dryRun bool) Result {
 	spec := hookSpecs[client]
-	path := filepath.Join(append([]string{e.Home}, spec.path...)...)
+	path := spec.path(e)
 	res := Result{Client: client, Name: spec.name, Path: path, Format: "hooks"}
 	manual := func(err error) Result {
 		res.Status, res.Detail = "manual", err.Error()
 		return res
 	}
 
-	ours := spec.groups(command, args)
+	if spec.file != nil {
+		return applyHookFile(res, spec, client, spec.file(e, command, args), remove, dryRun)
+	}
+	ours := spec.hooks(e, command, args)
 	snippet, err := marshal(map[string]any{"hooks": ours})
 	if err != nil {
 		return manual(err)
@@ -188,7 +131,7 @@ func ApplyHooks(e Env, client, command string, args []string, remove, dryRun boo
 		if !ok && hooks[event] != nil {
 			return manual(fmt.Errorf("hooks.%s in %s is not a list (add the snippet manually)", event, path))
 		}
-		groups = withoutOurs(groups)
+		groups = withoutOurs(groups, spec.flat)
 		if !remove {
 			groups = append(groups, entries...)
 		}
@@ -202,6 +145,9 @@ func ApplyHooks(e Env, client, command string, args []string, remove, dryRun boo
 		delete(doc, "hooks")
 	} else {
 		doc["hooks"] = hooks
+		if spec.flat && doc["version"] == nil {
+			doc["version"] = 1
+		}
 	}
 
 	if after, _ := json.Marshal(doc); string(after) == string(before) {
@@ -231,9 +177,15 @@ func ApplyHooks(e Env, client, command string, args []string, remove, dryRun boo
 }
 
 // withoutOurs drops this program's hooks, and any group that leaves empty.
-func withoutOurs(groups []any) []any {
+func withoutOurs(groups []any, flat bool) []any {
 	var kept []any
 	for _, g := range groups {
+		if flat {
+			if ourProgram(g) == "" {
+				kept = append(kept, g)
+			}
+			continue
+		}
 		group, _ := g.(map[string]any)
 		list, ok := group["hooks"].([]any)
 		if !ok {
@@ -257,7 +209,7 @@ func withoutOurs(groups []any) []any {
 }
 
 // commandLine splits the program from the arguments that follow "hook".
-var commandLine = regexp.MustCompile(`^(?:"([^"]+)"|(\S+)) hook( |$)`)
+var commandLine = regexp.MustCompile(`^(?:& )?(?:"([^"]+)"|(\S+)) hook( |$)`)
 
 // ourProgram returns the program h runs if h is one of this program's hooks.
 func ourProgram(h any) string {

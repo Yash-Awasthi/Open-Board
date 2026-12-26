@@ -25,6 +25,8 @@ func TestMigrateV2(t *testing.T) {
 		ALTER TABLE tasks DROP COLUMN priority;
 		ALTER TABLE tasks DROP COLUMN assignee;
 		ALTER TABLE tasks DROP COLUMN project;
+		ALTER TABLE tasks DROP COLUMN offered;
+		ALTER TABLE tasks DROP COLUMN version;
 		ALTER TABLE tasks DROP COLUMN lost;
 		DROP TABLE settings;
 		PRAGMA user_version = 2;`); err != nil {
@@ -58,6 +60,8 @@ func TestMigrateV3(t *testing.T) {
 		ALTER TABLE tasks DROP COLUMN priority;
 		ALTER TABLE tasks DROP COLUMN assignee;
 		ALTER TABLE tasks DROP COLUMN project;
+		ALTER TABLE tasks DROP COLUMN offered;
+		ALTER TABLE tasks DROP COLUMN version;
 		ALTER TABLE tasks DROP COLUMN lost;
 		DROP TABLE settings;
 		PRAGMA user_version = 3;`); err != nil {
@@ -87,6 +91,8 @@ func TestMigrateV4(t *testing.T) {
 		ALTER TABLE tasks DROP COLUMN priority;
 		ALTER TABLE tasks DROP COLUMN assignee;
 		ALTER TABLE tasks DROP COLUMN project;
+		ALTER TABLE tasks DROP COLUMN offered;
+		ALTER TABLE tasks DROP COLUMN version;
 		ALTER TABLE tasks DROP COLUMN lost;
 		DROP TABLE settings;
 		PRAGMA user_version = 4;`); err != nil {
@@ -112,7 +118,9 @@ func TestMigrateV5(t *testing.T) {
 	if _, err := d.AddTask(Task{ID: "T1", Channel: "c", Thread: "s", Title: "parse", Priority: 0, Assignee: "amy"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.conn.Exec(`ALTER TABLE tasks DROP COLUMN lost; DROP TABLE settings; PRAGMA user_version = 5;`); err != nil {
+	if _, err := d.conn.Exec(`ALTER TABLE tasks DROP COLUMN offered;
+		ALTER TABLE tasks DROP COLUMN version;
+		ALTER TABLE tasks DROP COLUMN lost; DROP TABLE settings; PRAGMA user_version = 5;`); err != nil {
 		t.Fatal(err)
 	}
 	d.Close()
@@ -125,6 +133,29 @@ func TestMigrateV5(t *testing.T) {
 	}
 	if got, err := d.DropTask("T1", "amy"); err != nil || got.State != StateQueued {
 		t.Fatalf("dropped: %+v %v", got, err)
+	}
+}
+
+// A version 6 board gains what a handoff needs.
+func TestMigrateV6(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "board.sqlite")
+	d, err := OpenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateTask("T1", "c", "s", "parse", "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.conn.Exec(`ALTER TABLE tasks DROP COLUMN offered; ALTER TABLE tasks DROP COLUMN version; PRAGMA user_version = 6;`); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	if d, err = OpenFile(path); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if got, err := d.ClaimTask("T1", "amy", 60); err != nil || got.Version != 2 || got.Offered != "" {
+		t.Fatalf("task: %+v %v", got, err)
 	}
 }
 

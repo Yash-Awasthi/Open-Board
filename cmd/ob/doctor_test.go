@@ -54,7 +54,7 @@ func TestDoctorFindsWhatIsBroken(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	old := strings.Replace(string(data), "|Bash|PowerShell", "", 1)
+	old := strings.Replace(string(data), "|Bash|PowerShell", "", -1)
 	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
 		t.Fatal(err)
 	}

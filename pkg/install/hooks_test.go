@@ -38,7 +38,7 @@ func TestHooksKeepTheUsersOwn(t *testing.T) {
 		t.Fatalf("first: %s", got)
 	}
 	// A moved binary replaces its old hooks rather than adding to them.
-	if got := apply(`C:\new\OB.exe`, false); got != "written" || count("/old/ob") != 0 || count(`OB.exe`) != 4 {
+	if got := apply(`C:\new\OB.exe`, false); got != "written" || count("/old/ob") != 0 || count(`OB.exe`) != 5 {
 		t.Fatalf("moved: %s", got)
 	}
 	if got := apply(`C:\new\OB.exe`, false); got != "unchanged" {
@@ -126,7 +126,7 @@ func TestCodexHooks(t *testing.T) {
 			t.Errorf("Codex knows neither: %s", data)
 		}
 		groups := doc.Hooks["PreToolUse"]
-		if len(groups) != 2 || len(groups[0].Hooks) != 2 || len(doc.Hooks["Stop"]) != 1 {
+		if len(groups) != 2 || len(groups[0].Hooks) != 2 || len(doc.Hooks["Stop"]) != 2 {
 			t.Fatalf("groups: %s", data)
 		}
 		return groups[1].Hooks[0].Command
@@ -150,5 +150,106 @@ func TestCodexHooks(t *testing.T) {
 	data, _ := os.ReadFile(path)
 	if s := string(data); strings.Contains(s, "hook codex") || !strings.Contains(s, "blob hook me") || !strings.Contains(s, "ob status") {
 		t.Errorf("only our hooks should go: %s", s)
+	}
+}
+
+func TestHooksOfEveryClient(t *testing.T) {
+	for client := range hookSpecs {
+		for _, goos := range []string{"windows", "linux"} {
+			t.Run(client+" on "+goos, func(t *testing.T) {
+				root := t.TempDir()
+				env := Env{GOOS: goos, Home: root, Documents: filepath.Join(root, "Papers")}
+				program := filepath.Join(root, "ob.exe")
+				if err := os.WriteFile(program, nil, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				args := []string{"--server", "http://127.0.0.1:4100"}
+				path := hookSpecs[client].path(env)
+				if got, problems := CheckHooks(env, client); got != "" || problems != nil {
+					t.Fatalf("none yet: %q %v", got, problems)
+				}
+				if got := ApplyHooks(env, client, program, args, false, true); got.Status != "dry-run" || !strings.Contains(got.Snippet, "hook") {
+					t.Fatalf("dry run: %+v", got)
+				}
+				if _, err := os.Stat(path); err == nil {
+					t.Fatal("a dry run wrote a file")
+				}
+				for _, want := range []string{"written", "unchanged"} {
+					if got := ApplyHooks(env, client, program, args, false, false); got.Status != want {
+						t.Fatalf("want %s: %+v", want, got)
+					}
+				}
+				if got, problems := CheckHooks(env, client); got != program || len(problems) != 0 {
+					data, _ := os.ReadFile(path)
+					t.Fatalf("check: %q %v\n%s", got, problems, data)
+				}
+				if err := os.Remove(program); err != nil {
+					t.Fatal(err)
+				}
+				if _, problems := CheckHooks(env, client); len(problems) != 1 {
+					t.Fatalf("the program is gone: %v", problems)
+				}
+				if got := ApplyHooks(env, client, program, args, true, false); got.Status != "removed" {
+					t.Fatalf("remove: %+v", got)
+				}
+				if data, _ := os.ReadFile(path); strings.Contains(string(data), "ob.exe") {
+					t.Fatalf("left behind: %s", data)
+				}
+			})
+		}
+	}
+}
+
+func TestAHookFileOfTheUserIsLeftAlone(t *testing.T) {
+	root := t.TempDir()
+	env := Env{GOOS: "windows", Home: root, Documents: root}
+	path := hookSpecs["cline"].path(env)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const mine = "Write-Output mine"
+	if err := os.WriteFile(path, []byte(mine), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ApplyHooks(env, "cline", `C:\ob.exe`, nil, false, false); !got.Failed() {
+		t.Errorf("install: %+v", got)
+	}
+	if got := ApplyHooks(env, "cline", `C:\ob.exe`, nil, true, false); got.Status != "absent" {
+		t.Errorf("remove: %+v", got)
+	}
+	if data, _ := os.ReadFile(path); string(data) != mine {
+		t.Errorf("changed to %s", data)
+	}
+}
+
+func TestCursorHooksKeepTheUsersOwn(t *testing.T) {
+	env := Env{GOOS: "windows", Home: t.TempDir()}
+	path := hookSpecs["cursor"].path(env)
+	const user = `{"version":1,"hooks":{"stop":[{"command":"./mine.sh"}]}}`
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(user), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := ApplyHooks(env, "cursor", `C:\My Tools\ob.exe`, nil, false, false); got.Status != "written" {
+		t.Fatalf("install: %+v", got)
+	}
+	data, _ := os.ReadFile(path)
+	var doc struct {
+		Hooks map[string][]struct{ Command, Matcher string }
+	}
+	if err := json.Unmarshal(data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	if got := doc.Hooks["stop"]; len(got) != 2 || got[0].Command != "./mine.sh" || got[1].Command != `& "C:\My Tools\ob.exe" hook cursor Stop` {
+		t.Fatalf("stop: %+v", got)
+	}
+	if got := ApplyHooks(env, "cursor", `C:\My Tools\ob.exe`, nil, true, false); got.Status != "removed" {
+		t.Fatalf("remove: %+v", got)
+	}
+	data, _ = os.ReadFile(path)
+	if s := string(data); !strings.Contains(s, "./mine.sh") || strings.Contains(s, "ob.exe") {
+		t.Fatalf("after: %s", s)
 	}
 }

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"github.com/Yash-Awasthi/open-board/pkg/agents"
+	codexapp "github.com/Yash-Awasthi/open-board/pkg/codex"
 	"github.com/Yash-Awasthi/open-board/pkg/mcp"
 	"github.com/Yash-Awasthi/open-board/pkg/shellwrites"
 )
@@ -31,7 +33,12 @@ type hookInput struct {
 	ToolName  string `json:"tool_name"`
 	AgentID   string `json:"agent_id"`         // set inside a subagent
 	Continued bool   `json:"stop_hook_active"` // the turn went on because of a Stop hook
-	Codex     bool   `json:"-"`
+	// AnyShell means a command may be for PowerShell whatever the tool is called.
+	AnyShell bool `json:"-"`
+	// LocksOnly asks for refusals and leaves the news for a hook that can pass it on.
+	LocksOnly bool `json:"-"`
+	// App is set where hooks and MCP server may share no process.
+	App       string `json:"-"`
 	ToolInput struct {
 		FilePath     string `json:"file_path"`
 		NotebookPath string `json:"notebook_path"`
@@ -51,8 +58,13 @@ type hookAgent struct {
 // the background, waits for mail and wakes the idle session. SessionStart, after
 // compaction, repeats what the agent holds. Anything unexpected lets the session
 // carry on. "ob hook codex" answers Codex, whose Stop hook cannot wake a session:
-// it keeps the turn from ending while there is mail.
+// it keeps the turn from ending while there is mail. A second one in the
+// background, "ob hook codex wake", tries the app server instead. The other apps
+// are in hookapps.go.
 func cmdHook(g global, client ...string) int {
+	if len(client) == 2 && hookApps[client[0]].refuse != nil {
+		return cmdAppHook(g, client[0], client[1])
+	}
 	codex, hosts := slices.Contains(client, "codex"), []int{os.Getppid()}
 	if codex {
 		hosts = agents.Ancestors(os.Getppid(), 6) // a shell runs the hook
@@ -63,7 +75,7 @@ func cmdHook(g global, client ...string) int {
 	if err != nil || json.Unmarshal(bytes.TrimPrefix(data, []byte("\xef\xbb\xbf")), &in) != nil {
 		return 0
 	}
-	in.Codex = codex
+	in.AnyShell = codex
 	c := newAPIClient(g)
 	c.http = &http.Client{Transport: &http.Transport{
 		DialContext: (&net.Dialer{Timeout: 300 * time.Millisecond}).DialContext,
@@ -81,15 +93,30 @@ func cmdHook(g global, client ...string) int {
 		if len(out) > 1 {
 			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"hookSpecificOutput": out})
 		}
+	case "PermissionRequest", "Notification": // it waits for its user
+		c.http.Timeout = 2 * time.Second
+		setAsking(c, in, true, hosts...)
 	case "PostToolUse": // the user has answered
 		c.http.Timeout = 2 * time.Second
-		_ = c.do(http.MethodPost, "/api/touch", map[string]any{"session": in.SessionID, "host_pids": hosts, "quiet": true}, nil)
+		setAsking(c, in, false, hosts...)
 	case "SessionStart":
 		c.http.Timeout = 2 * time.Second
 		if text := holdings(c, in, hosts...); text != "" {
 			fmt.Println(text)
 		}
 	case "Stop":
+		if slices.Contains(client, "wake") {
+			c.http.Timeout = 5 * time.Minute
+			if text := waitForMail(c, in, hosts...); text != "" {
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				defer cancel()
+				// Without a server to ask, the mail waits for the next turn.
+				_ = codexapp.Wake(ctx, os.Getenv("OB_CODEX_URL"), in.SessionID, text)
+			}
+			return 0
+		}
+		c.http.Timeout = 2 * time.Second
+		setAsking(c, in, false, hosts...)
 		if codex {
 			c.http.Timeout = 2 * time.Second
 			out := map[string]any{}
@@ -124,7 +151,7 @@ func hookSelf(c *apiClient, in hookInput, hosts ...int) (self *hookAgent, all []
 			sessions = append(sessions, agents.Session{Name: a.Name, ID: a.Session, HostPID: a.HostPID})
 		}
 	}
-	name := agents.FindSession(sessions, in.SessionID, hosts)
+	name := agents.FindSession(sessions, in.SessionID, hosts, in.App)
 	for i, a := range out.Agents {
 		if name != "" && a.Name == name {
 			return &out.Agents[i], out.Agents, nil
@@ -181,8 +208,7 @@ func (in hookInput) targets() []string {
 			return paths
 		}
 		paths := shellwrites.Targets(cmd, in.ToolName == "PowerShell", in.CWD)
-		if in.ToolName == "Bash" && in.Codex && runtime.GOOS == "windows" {
-			// Codex calls every shell Bash, and here it is usually PowerShell.
+		if in.AnyShell && in.ToolName != "PowerShell" && runtime.GOOS == "windows" {
 			paths = append(paths, shellwrites.Targets(cmd, true, in.CWD)...)
 		}
 		return paths
@@ -215,7 +241,8 @@ func beforeTool(c *apiClient, in hookInput, hosts ...int) (refusal, news string)
 	asks := in.ToolName == "AskUserQuestion"
 	err := c.do(http.MethodPost, "/api/touch", map[string]any{
 		"session": in.SessionID, "host_pids": hosts, "paths": in.targets(), "asking": asks,
-		"quiet": in.AgentID != "", // the main session has to hear of its mail
+		"quiet":      in.AgentID != "", // the main session has to hear of its mail
+		"locks_only": in.LocksOnly, "app": in.App,
 	}, &out)
 	if err != nil {
 		return "", ""
@@ -248,6 +275,11 @@ func beforeTool(c *apiClient, in hookInput, hosts ...int) (refusal, news string)
 		lines = append(lines, "Open-Board. "+mcp.UnreadText(out.Threads))
 	}
 	return "", strings.Join(lines, "\n")
+}
+
+// setAsking tells the board that the session waits for its user, or no longer does.
+func setAsking(c *apiClient, in hookInput, on bool, hosts ...int) {
+	_ = c.do(http.MethodPost, "/api/touch", map[string]any{"session": in.SessionID, "host_pids": hosts, "quiet": true, "asking": on, "app": in.App}, nil)
 }
 
 // closedSession reports a name whose host process is gone: it will never release

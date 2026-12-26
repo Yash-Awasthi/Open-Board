@@ -161,6 +161,7 @@ func (s *Server) Handler(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/tasks/reopen", s.handleTaskReopen)
 	mux.HandleFunc("/api/tasks/cancel", s.handleTaskCancel)
 	mux.HandleFunc("/api/pause", s.handlePause)
+	mux.HandleFunc("/api/receipts", s.handleReceipts)
 	mux.HandleFunc("/api/join", s.handleJoin)
 	mux.HandleFunc("/api/connectors", s.handleConnectors)
 	mux.HandleFunc("/api/connectors/tools", s.handleConnectorTools)
@@ -263,7 +264,7 @@ func writeBoardErr(w http.ResponseWriter, err error) {
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, db.ErrTaskBlocked):
 		writeErr(w, http.StatusConflict, err.Error())
-	case errors.Is(err, db.ErrTaskNotOwned), errors.Is(err, db.ErrTaskState), errors.Is(err, db.ErrPaused), errors.Is(err, db.ErrTaskExists):
+	case errors.Is(err, db.ErrTaskNotOwned), errors.Is(err, db.ErrTaskState), errors.Is(err, db.ErrTaskChanged), errors.Is(err, db.ErrPaused), errors.Is(err, db.ErrTaskExists):
 		writeErr(w, http.StatusConflict, err.Error())
 	default:
 		writeErr(w, http.StatusInternalServerError, err.Error())
@@ -683,7 +684,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 
 	switch verb {
 	case "claim":
-		if _, err := d.ClaimTask(taskID, actor, tasks.DefaultLeaseSeconds); err != nil {
+		if _, err := s.claim(d, taskID, actor, tasks.DefaultLeaseSeconds); err != nil {
 			writeBoardErr(w, err)
 			return
 		}
@@ -731,7 +732,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		}
 	case "review-fail":
 		if taskID != "" {
-			if t, err := s.reopen(d, taskID, actor, ""); err != nil {
+			if t, err := s.reopen(d, taskID, actor, "", 0); err != nil {
 				warnings = append(warnings, friendlyTaskWarning(verb, taskID, err))
 			} else if to := "@" + t.Assignee; t.Assignee != "" && !slices.Contains(parsed.Mentions, to) {
 				parsed.Mentions = append(parsed.Mentions, to)
@@ -1191,9 +1192,9 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 	var t *db.Task
 	var err error
 	if req.TaskID != "" {
-		t, err = d.ClaimTask(req.TaskID, req.Agent, tasks.NormalizeLease(req.Lease))
+		t, err = s.claim(d, req.TaskID, req.Agent, tasks.NormalizeLease(req.Lease))
 		if errors.Is(err, db.ErrTaskTaken) && s.requeueAbandoned(d, req.TaskID, req.Agent) {
-			t, err = d.ClaimTask(req.TaskID, req.Agent, tasks.NormalizeLease(req.Lease))
+			t, err = s.claim(d, req.TaskID, req.Agent, tasks.NormalizeLease(req.Lease))
 		}
 	} else {
 		t, err = s.claimNext(r.Context(), d, nextTask{thread: req.Thread, project: req.Project, agent: req.Agent,

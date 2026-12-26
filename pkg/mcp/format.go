@@ -54,6 +54,8 @@ type taskRow struct {
 	Assignee   string     `json:"assignee"`
 	Project    string     `json:"project"`
 	WaitingOn  []string   `json:"waiting_on"`
+	Offered    string     `json:"offered"`
+	Version    int64      `json:"version"`
 }
 
 type lockRow struct {
@@ -84,7 +86,9 @@ func (t taskRow) line(here string) string {
 	if len(t.WaitingOn) > 0 {
 		s += " (waits on " + strings.Join(t.WaitingOn, ", ") + ")"
 	}
-	if t.Assignee != "" && t.Assignee != t.Owner && open {
+	if t.Offered != "" {
+		s += " (offered to @" + t.Offered + ")"
+	} else if t.Assignee != "" && t.Assignee != t.Owner && open {
 		s += " (for @" + t.Assignee + ")"
 	}
 	if t.Project != "" && t.Project != here && open {
@@ -115,7 +119,7 @@ func formatAgents(agents []agentRow, me string, now time.Time) string {
 			line = fmt.Sprintf("@%s %s, seen %s ago", a.Name, a.State, shortAge(idle))
 		}
 		if a.Asking {
-			line += ", asking its user"
+			line += ", waiting for its user"
 		}
 		if a.Folder != "" {
 			line += ", in " + quote(a.Folder)

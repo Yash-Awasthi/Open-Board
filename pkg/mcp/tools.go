@@ -309,7 +309,7 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 		sent += "\nhas old mail unread, so may be slow: @" + strings.Join(quiet, " @")
 	}
 	if asking := among(posts.asking); len(asking) > 0 {
-		sent += "\nasking its user something, so may be slow: @" + strings.Join(asking, " @")
+		sent += "\nwaiting for its user, so may be slow: @" + strings.Join(asking, " @")
 	}
 	sent += s.unreached(ctx, away, unknown)
 	// Nobody who is away can answer, so waiting for them only burns time.
@@ -356,7 +356,7 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 		}
 	}
 	if len(got) == 0 {
-		return sent + "; no reply yet", nil
+		return sent + "; no reply yet" + s.seenBy(ctx, room, names, posts.ids), nil
 	}
 	if replied(got, names) {
 		return formatEvents(got), nil
@@ -477,6 +477,7 @@ func (s *session) history(ctx context.Context, room string, after int64, limit i
 		return "nothing in " + room, nil
 	}
 	text, shown := formatOld(out.Events, after > 0)
+	text += s.notReadYet(ctx, room, shown)
 	s.setRoom(room)
 	from := shown[0].ID
 	if from == out.Summary && len(shown) > 1 {
@@ -630,6 +631,9 @@ func (s *session) status(ctx context.Context, raw json.RawMessage) (string, erro
 			return "", err
 		}
 	}
+	for _, t := range out.Tasks {
+		s.saw(t)
+	}
 	parts := []string{formatAgents(out.Agents, s.me(), time.Now())}
 	if out.Paused {
 		parts = append(parts, "board paused: no task is handed out")
@@ -665,6 +669,7 @@ func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error)
 	}
 	// reply describes the task that a call returned, and all that came with it.
 	reply := func() string {
+		s.saw(out.Task)
 		text := out.Task.line(s.project())
 		if len(out.Unblocked) > 0 {
 			text += "\nunblocked: " + strings.Join(out.Unblocked, ", ")
@@ -709,12 +714,17 @@ func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error)
 		}
 		return reply(), nil
 	case "release", "reopen", "cancel":
+		last := s.forget(a.ID)
+		if (a.Op == "reopen") != (last.State == "done" || last.State == "failed") {
+			last.Version = 0 // it changed as this one expects, which news in chat may have told
+		}
 		return post("/api/tasks/"+a.Op, map[string]any{
-			"task_id": a.ID, "agent": s.me(), "for": SanitizeName(a.To), "note": a.Note,
+			"task_id": a.ID, "agent": s.me(), "for": SanitizeName(a.To), "note": a.Note, "version": last.Version,
 		})
 	case "done":
 		return post("/api/done", map[string]any{"task_id": a.ID, "agent": s.me(), "summary": a.Note})
 	case "working", "fail":
+		s.forget(a.ID)
 		if err := get(); err != nil {
 			return "", err
 		}
@@ -730,6 +740,22 @@ func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error)
 	default:
 		return "", fmt.Errorf("op must be add, claim, show, working, done, fail, release, reopen or cancel")
 	}
+}
+
+func (s *session) saw(t taskRow) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.seen[t.ID] = t
+}
+
+// forget returns a task as last shown. Deciding on it uses that up, so repeating
+// a refused decision goes through.
+func (s *session) forget(id string) taskRow {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	t := s.seen[id]
+	delete(s.seen, id)
+	return t
 }
 
 func (s *session) lock(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -829,6 +855,7 @@ type event struct {
 	Thread    string    `json:"thread"`
 	ActorID   string    `json:"actor_id"`
 	Content   string    `json:"content"`
+	Mentions  []string  `json:"mentions"`
 	CreatedAt time.Time `json:"created_at"`
 }
 

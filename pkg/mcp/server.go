@@ -172,11 +172,13 @@ type session struct {
 
 	joinOnce    sync.Once // for clients that never initialize
 	projectOnce sync.Once
+	// seen holds the tasks as this agent was last shown them.
+	seen        map[string]taskRow
 	projectName string
 }
 
 func newSession(c *Client, opts Options) *session {
-	s := &session{c: c, opts: opts, maxWait: defaultWait, inflight: map[string]context.CancelFunc{}, turns: map[*turn]bool{}}
+	s := &session{c: c, opts: opts, maxWait: defaultWait, inflight: map[string]context.CancelFunc{}, turns: map[*turn]bool{}, seen: map[string]taskRow{}}
 	if c != nil {
 		s.agent = c.Agent
 	}

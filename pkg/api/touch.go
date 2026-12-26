@@ -106,6 +106,10 @@ func (s *Server) handleTouch(w http.ResponseWriter, r *http.Request) {
 		Paths   []string `json:"paths"`
 		Quiet   bool     `json:"quiet"`  // leave the mail for someone else to hear of
 		Asking  bool     `json:"asking"` // about to ask its user something
+		// LocksOnly leaves out the news, for a hook that could not pass it on.
+		LocksOnly bool `json:"locks_only"`
+		// App is the client's name, if its hooks run in a process of their own.
+		App string `json:"app"`
 	}
 	if !decodeBody(w, r, &req) {
 		return
@@ -126,7 +130,7 @@ func (s *Server) handleTouch(w http.ResponseWriter, r *http.Request) {
 	if req.HostPID > 0 {
 		req.Hosts = append(req.Hosts, req.HostPID)
 	}
-	self := agents.FindSession(sessions, req.Session, req.Hosts)
+	self := agents.FindSession(sessions, req.Session, req.Hosts, req.App)
 	if self == "" {
 		writeJSON(w, http.StatusOK, map[string]any{})
 		return
@@ -163,7 +167,7 @@ func (s *Server) handleTouch(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	out := map[string]any{"agent": self, "locked": locked}
-	if len(locked) == 0 {
+	if len(locked) == 0 && !req.LocksOnly {
 		now := time.Now()
 		for _, f := range files {
 			for name, at := range s.edits.record(channel, f.path, f.key, self, running, now) {
@@ -173,7 +177,7 @@ func (s *Server) handleTouch(w http.ResponseWriter, r *http.Request) {
 		out["also"] = also
 	}
 	asks := req.Asking
-	if !req.Quiet {
+	if !req.Quiet && !req.LocksOnly {
 		if threads, err := d.Unread(self, req.Asking); err == nil && len(threads) > 0 &&
 			s.notices.tell(channel+"/"+self, threads[0].LastID, time.Now()) {
 			out["threads"] = threads

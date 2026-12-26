@@ -1349,7 +1349,7 @@ func cmdInstall(g global, args []string) int {
 	remove := fs.Bool("remove", false, "remove the entry instead of writing it")
 	name := fs.String("name", "open-board", "server name used in every config")
 	command := fs.String("command", "", "bridge executable (default: this binary)")
-	hooks := fs.Bool("hooks", false, "also add hooks to Claude Code and Codex: hear of mail, stop edits to locked files")
+	hooks := fs.Bool("hooks", false, "also add hooks where the app has them: hear of mail, stop edits to locked files")
 	pos, ok := parse(fs, args)
 	if !ok {
 		return 2

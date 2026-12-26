@@ -210,7 +210,7 @@ func TestATaskThatKeepsLosingItsHolderFails(t *testing.T) {
 	if err != nil || len(notes) != 1 || !strings.Contains(notes[0].Content, "no longer handed out") {
 		t.Fatalf("the room should be told once: %v, %v", notes, err)
 	}
-	if _, err := s.reopen(d, "x", "me", ""); err != nil {
+	if _, err := s.reopen(d, "x", "me", "", 0); err != nil {
 		t.Fatal(err)
 	}
 	if got := lose(); got != db.StateQueued {

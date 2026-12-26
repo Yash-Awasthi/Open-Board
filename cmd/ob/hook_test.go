@@ -224,6 +224,15 @@ func TestHookWakesOnMailWithoutItsText(t *testing.T) {
 // runHook gives cmdHook an event as an app would and returns what it prints.
 func runHook(t *testing.T, g global, event map[string]any, client ...string) string {
 	t.Helper()
+	got, code := hookOutput(t, g, event, client...)
+	if code != 0 {
+		t.Fatalf("exit %d", code)
+	}
+	return got
+}
+
+func hookOutput(t *testing.T, g global, event map[string]any, client ...string) (string, int) {
+	t.Helper()
 	data, err := json.Marshal(event)
 	if err != nil {
 		t.Fatal(err)
@@ -247,10 +256,10 @@ func runHook(t *testing.T, g global, event map[string]any, client ...string) str
 	os.Stdin, os.Stdout = stdin, stdout
 	out.Close()
 	got, err := os.ReadFile(filepath.Join(dir, "out"))
-	if err != nil || code != 0 {
-		t.Fatalf("exit %d, %v", code, err)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return string(got)
+	return string(got), code
 }
 
 func TestCodexHook(t *testing.T) {
