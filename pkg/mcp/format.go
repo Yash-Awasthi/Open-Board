@@ -43,10 +43,13 @@ type taskRow struct {
 	Thread     string     `json:"thread"`
 	Title      string     `json:"title"`
 	Contract   string     `json:"contract_interface"`
-	DependsOn  string     `json:"depends_on"`
 	State      string     `json:"state"`
 	Owner      string     `json:"owner"`
 	LeaseUntil *time.Time `json:"lease_until"`
+	Priority   *int       `json:"priority"`
+	Assignee   string     `json:"assignee"`
+	Project    string     `json:"project"`
+	WaitingOn  []string   `json:"waiting_on"`
 }
 
 type lockRow struct {
@@ -60,9 +63,13 @@ type threadRow struct {
 	Events int64  `json:"events"`
 }
 
-func (t taskRow) line() string {
+// line describes a task to someone working in the repository here.
+func (t taskRow) line(here string) string {
 	open := t.State != "done" && t.State != "failed"
 	s := t.ID + " " + t.State
+	if t.Priority != nil && *t.Priority != 2 && open {
+		s += fmt.Sprintf(" P%d", *t.Priority)
+	}
 	if t.Owner != "" {
 		s += " @" + t.Owner
 	}
@@ -70,8 +77,14 @@ func (t taskRow) line() string {
 		s += " until " + t.LeaseUntil.Local().Format("15:04")
 	}
 	s += ": " + quote(t.Title)
-	if t.DependsOn != "" {
-		s += " (after " + t.DependsOn + ")"
+	if len(t.WaitingOn) > 0 {
+		s += " (waits on " + strings.Join(t.WaitingOn, ", ") + ")"
+	}
+	if t.Assignee != "" && t.Assignee != t.Owner && open {
+		s += " (for @" + t.Assignee + ")"
+	}
+	if t.Project != "" && t.Project != here && open {
+		s += " (in " + quote(t.Project) + ")"
 	}
 	if t.Contract != "" && open {
 		s += " | contract: " + quote(t.Contract)
@@ -124,22 +137,14 @@ func shortAge(d time.Duration) string {
 	return fmt.Sprintf("%dh", int(d.Hours()))
 }
 
-// formatTasks lists open tasks, or every task it is given when all is set.
-func formatTasks(tasks []taskRow, all bool) string {
+// formatTasks lists tasks, then how many more and how many closed ones there are.
+func formatTasks(tasks []taskRow, more, closed int, here string) string {
 	var lines []string
-	closed, cut := 0, 0
 	for _, t := range tasks {
-		switch {
-		case !all && (t.State == "done" || t.State == "failed"):
-			closed++
-		case len(lines) == maxTaskLines:
-			cut++
-		default:
-			lines = append(lines, t.line())
-		}
+		lines = append(lines, t.line(here))
 	}
-	if cut > 0 {
-		lines = append(lines, fmt.Sprintf("+%d more tasks", cut))
+	if more > 0 {
+		lines = append(lines, fmt.Sprintf("+%d more tasks", more))
 	}
 	if closed > 0 {
 		lines = append(lines, fmt.Sprintf("%d closed tasks", closed))

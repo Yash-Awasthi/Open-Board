@@ -111,7 +111,7 @@ func holdings(c *apiClient, in hookInput, host int) string {
 			Agent string `json:"owner_agent"`
 		} `json:"locks"`
 	}
-	if c.do(http.MethodGet, "/api/tasks", nil, &out) != nil || c.do(http.MethodGet, "/api/locks", nil, &out) != nil {
+	if c.do(http.MethodGet, "/api/tasks?state=open", nil, &out) != nil || c.do(http.MethodGet, "/api/locks", nil, &out) != nil {
 		return ""
 	}
 	var tasks, files []string

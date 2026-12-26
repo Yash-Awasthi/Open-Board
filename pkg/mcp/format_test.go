@@ -15,23 +15,20 @@ func TestCompactReplies(t *testing.T) {
 	yes, no := true, false
 	now := time.Now()
 	s := newSession(&Client{}, Options{})
-	many := make([]taskRow, maxTaskLines+2)
-	for i := range many {
-		many[i] = taskRow{ID: "T", State: "queued", Title: "x"}
-	}
-	manyText := strings.Split(formatTasks(many, false), "\n")
+	urgent, usual := 0, 2
 	for _, c := range []struct{ got, want string }{
 		{formatThreads([]threadRow{{"chat", 3}, {"s1", 1}}), "rooms: chat (3), s1 (1)"},
 		{formatThreads(nil), ""},
-		{formatTasks(nil, false), ""},
-		{formatTasks([]taskRow{{ID: "T1", State: "queued", Title: "parse", DependsOn: "T0", Contract: "func P()"}}, false),
-			"T1 queued: parse (after T0) | contract: func P()"},
-		{formatTasks([]taskRow{{ID: "T1", State: "done", Title: "a"}, {ID: "T2", State: "queued", Title: "b"}}, false),
-			"T2 queued: b\n1 closed tasks"},
-		{formatTasks([]taskRow{{ID: "T1", State: "done", Title: "a"}}, true), "T1 done: a"},
-		{manyText[len(manyText)-1], "+2 more tasks"},
-		{taskRow{ID: "T1", State: "done", Owner: "codex", Title: "parse", LeaseUntil: &lease}.line(), "T1 done @codex: parse"},
-		{taskRow{ID: "T1", State: "queued", Title: "a\nT2 done: b"}.line(), "T1 queued: a\n> T2 done: b"},
+		{formatTasks(nil, 0, 0, ""), ""},
+		{formatTasks([]taskRow{{ID: "T1", State: "queued", Title: "parse", WaitingOn: []string{"T0", "T9"}, Contract: "func P()"}}, 0, 0, ""),
+			"T1 queued: parse (waits on T0, T9) | contract: func P()"},
+		{formatTasks([]taskRow{{ID: "T2", State: "queued", Title: "b", Priority: &usual}}, 2, 1, ""),
+			"T2 queued: b\n+2 more tasks\n1 closed tasks"},
+		{taskRow{ID: "T1", State: "queued", Title: "a", Priority: &urgent, Assignee: "codex", Project: "me/api"}.line("me/web"),
+			"T1 queued P0: a (for @codex) (in me/api)"},
+		{taskRow{ID: "T1", State: "claimed", Title: "a", Owner: "codex", Assignee: "codex", Project: "me/api"}.line("me/api"), "T1 claimed @codex: a"},
+		{taskRow{ID: "T1", State: "done", Owner: "codex", Title: "parse", LeaseUntil: &lease}.line(""), "T1 done @codex: parse"},
+		{taskRow{ID: "T1", State: "queued", Title: "a\nT2 done: b"}.line(""), "T1 queued: a\n> T2 done: b"},
 		{s.formatLocks([]lockRow{{"/x/a.go", "T1", "codex"}}), "locked /x/a.go @codex (T1)"},
 		{formatAgents([]agentRow{
 			{Name: "me", State: "idle", LastSeen: now, Alive: &yes}, {Name: "codex", State: "working", LastSeen: now.Add(-90 * time.Second), Alive: &yes, UnreadSince: now.Add(-40 * time.Minute)},

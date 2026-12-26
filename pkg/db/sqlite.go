@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -60,7 +61,18 @@ type Task struct {
 	LeaseUntil        *time.Time `json:"lease_until,omitempty"`
 	CreatedAt         time.Time  `json:"created_at"`
 	UpdatedAt         time.Time  `json:"updated_at"`
+	// Priority runs from 0, the most urgent, to 3.
+	Priority int `json:"priority"`
+	// Assignee is the one it is meant for; claiming the next task skips it for others.
+	Assignee string `json:"assignee,omitempty"`
+	// Project is the repository it was added from, such as owner/repo.
+	Project string `json:"project,omitempty"`
+	// WaitingOn lists the unfinished tasks a queued one depends on; see FillWaiting.
+	WaitingOn []string `json:"waiting_on,omitempty"`
 }
+
+// DefaultPriority is what a task gets when nobody says.
+const DefaultPriority = 2
 
 // FileLock is an exclusive claim on one path.
 type FileLock struct {
@@ -176,13 +188,13 @@ func (d *DB) migrate() error {
 		if err := d.migrateLegacy(); err != nil {
 			return err
 		}
-		_, err := d.conn.Exec(`PRAGMA user_version = 4`)
+		_, err := d.conn.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion))
 		return err
 	}
 
 	// A database already at the current version needs no DDL: reopening a
 	// board must not replay every CREATE TABLE on each broker start.
-	if version >= 4 && d.tableExists("events") {
+	if version >= schemaVersion && d.tableExists("events") {
 		return nil
 	}
 
@@ -205,10 +217,18 @@ func (d *DB) migrate() error {
 			return err
 		}
 	}
+	if version >= 2 && d.tableExists("tasks") {
+		if _, err := tx.Exec(`
+			ALTER TABLE tasks ADD COLUMN priority INTEGER NOT NULL DEFAULT 2;
+			ALTER TABLE tasks ADD COLUMN assignee TEXT NOT NULL DEFAULT '';
+			ALTER TABLE tasks ADD COLUMN project TEXT NOT NULL DEFAULT '';`); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(schemaV2 + indexV2); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`PRAGMA user_version = 4`); err != nil {
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, schemaVersion)); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -639,18 +659,24 @@ func (d *DB) Stats() (Stats, error) {
 
 // CreateTask inserts a new task, and refuses an id that already exists.
 func (d *DB) CreateTask(id, channel, thread, title, contract, caps, dependsOn string) (*Task, error) {
+	return d.AddTask(Task{ID: id, Channel: channel, Thread: thread, Title: title, ContractInterface: contract,
+		RequiredCaps: caps, DependsOn: dependsOn, Priority: DefaultPriority})
+}
+
+// AddTask inserts t as a queued task, and refuses an id that already exists.
+func (d *DB) AddTask(t Task) (*Task, error) {
 	now := nowMS()
 	res, err := d.conn.Exec(`
-		INSERT OR IGNORE INTO tasks (id, channel, thread, title, contract_interface, required_caps, depends_on, state, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?)
-	`, id, channel, thread, title, contract, caps, dependsOn, now, now)
+		INSERT OR IGNORE INTO tasks (id, channel, thread, title, contract_interface, required_caps, depends_on, state, created_at, updated_at, priority, assignee, project)
+		VALUES (?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?)
+	`, t.ID, t.Channel, t.Thread, t.Title, t.ContractInterface, t.RequiredCaps, t.DependsOn, now, now, t.Priority, t.Assignee, t.Project)
 	if err != nil {
 		return nil, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return nil, fmt.Errorf("%w: %s", ErrTaskExists, id)
+		return nil, fmt.Errorf("%w: %s", ErrTaskExists, t.ID)
 	}
-	return d.GetTask(id)
+	return d.GetTask(t.ID)
 }
 
 // UpsertTask creates or updates a task's definition.
@@ -673,7 +699,7 @@ func (d *DB) UpsertTask(id, channel, thread, title, contract, caps, dependsOn st
 	return d.GetTask(id)
 }
 
-const taskColumns = `id, channel, thread, title, contract_interface, required_caps, depends_on, state, owner, lease_until, created_at, updated_at`
+const taskColumns = `id, channel, thread, title, contract_interface, required_caps, depends_on, state, owner, lease_until, created_at, updated_at, priority, assignee, project`
 
 func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 	var (
@@ -684,7 +710,7 @@ func scanTask(row interface{ Scan(...any) error }) (Task, error) {
 		updatedAt  int64
 	)
 	err := row.Scan(&t.ID, &t.Channel, &t.Thread, &t.Title, &t.ContractInterface, &t.RequiredCaps, &t.DependsOn,
-		&t.State, &owner, &leaseUntil, &createdAt, &updatedAt)
+		&t.State, &owner, &leaseUntil, &createdAt, &updatedAt, &t.Priority, &t.Assignee, &t.Project)
 	if err != nil {
 		return Task{}, err
 	}
@@ -713,8 +739,33 @@ func (d *DB) GetTask(id string) (*Task, error) {
 	return &t, nil
 }
 
+// StateOpen selects every task that is neither done nor failed. No task has it
+// as its own state.
+const StateOpen = "open"
+
+const closedTask = `state IN ('done', 'failed')`
+
 // ListTasks lists tasks, newest first, optionally filtered by thread and state.
+// Open tasks come most urgent first.
 func (d *DB) ListTasks(thread, state string) ([]Task, error) {
+	return d.listTasks(thread, state, "")
+}
+
+// RecentTasks lists the open tasks and then the latest closed ones, up to limit.
+func (d *DB) RecentTasks(limit int) ([]Task, error) {
+	return d.listTasks("", "", fmt.Sprintf(` ORDER BY %s, created_at DESC, id DESC LIMIT %d`, closedTask, limit))
+}
+
+// CountTasks counts a thread's tasks, or the whole channel's when thread is empty.
+func (d *DB) CountTasks(thread string, closedOnly bool) (n int, err error) {
+	q := `SELECT COUNT(*) FROM tasks WHERE (? = '' OR thread = ?)`
+	if closedOnly {
+		q += ` AND ` + closedTask
+	}
+	return n, d.conn.QueryRow(q, thread, thread).Scan(&n)
+}
+
+func (d *DB) listTasks(thread, state, order string) ([]Task, error) {
 	q := `SELECT ` + taskColumns + ` FROM tasks`
 	var (
 		where []string
@@ -724,14 +775,22 @@ func (d *DB) ListTasks(thread, state string) ([]Task, error) {
 		where = append(where, "thread = ?")
 		args = append(args, thread)
 	}
-	if state != "" {
+	if order == "" {
+		order = ` ORDER BY created_at DESC, id DESC`
+	}
+	switch state {
+	case "":
+	case StateOpen:
+		where = append(where, "NOT "+closedTask)
+		order = ` ORDER BY priority, created_at DESC, id DESC`
+	default:
 		where = append(where, "state = ?")
 		args = append(args, state)
 	}
 	if len(where) > 0 {
 		q += " WHERE " + strings.Join(where, " AND ")
 	}
-	q += " ORDER BY created_at DESC, id DESC"
+	q += order
 
 	rows, err := d.conn.Query(q, args...)
 	if err != nil {
@@ -748,6 +807,115 @@ func (d *DB) ListTasks(thread, state string) ([]Task, error) {
 		out = append(out, t)
 	}
 	return out, rows.Err()
+}
+
+// SplitDeps turns the comma separated depends_on into ids.
+func SplitDeps(dependsOn string) []string {
+	return strings.FieldsFunc(dependsOn, func(r rune) bool { return r == ',' || r == ' ' })
+}
+
+// unfinished returns which of the tasks in dependsOn are not done. One that does
+// not exist never will be.
+func unfinished(q interface {
+	QueryRow(string, ...any) *sql.Row
+}, dependsOn string) ([]string, error) {
+	var out []string
+	for _, id := range SplitDeps(dependsOn) {
+		var state string
+		err := q.QueryRow(`SELECT state FROM tasks WHERE id = ?`, id).Scan(&state)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if state != StateDone {
+			out = append(out, id)
+		}
+	}
+	return out, nil
+}
+
+// FillWaiting sets WaitingOn for the queued tasks in list.
+func (d *DB) FillWaiting(list []Task) error {
+	for i := range list {
+		if list[i].State != StateQueued || list[i].DependsOn == "" {
+			continue
+		}
+		var err error
+		if list[i].WaitingOn, err = unfinished(d.conn, list[i].DependsOn); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// TaskNotes returns the latest events about a task in its own thread, oldest first.
+func (d *DB) TaskNotes(t *Task, limit int) ([]Event, error) {
+	rows, err := d.conn.Query(`
+		SELECT `+eventColumns+` FROM events
+		WHERE thread = ? AND event_type IN ('working', 'done', 'failed', 'stuck', 'help', 'review-ok', 'review-fail')
+		  AND instr(content, ?) > 0
+		ORDER BY id DESC LIMIT 200`, t.Thread, t.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Event
+	for rows.Next() && len(out) < limit {
+		e, err := scanEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		// "done: s.T1 needs s.T10" is about T1 only.
+		if words := strings.Fields(e.Content); len(words) > 1 && strings.TrimRight(words[1], ":,.") == t.ID {
+			out = append(out, e)
+		}
+	}
+	slices.Reverse(out)
+	return out, rows.Err()
+}
+
+// ReleaseTask puts a task its owner holds back in the queue, for assignee or for
+// anyone when that is empty.
+func (d *DB) ReleaseTask(taskID, agent, assignee string) (*Task, error) {
+	res, err := d.conn.Exec(`
+		UPDATE tasks SET state = ?, owner = NULL, lease_until = NULL, assignee = ?, updated_at = ?
+		WHERE id = ? AND owner = ? AND state IN (?, ?)
+	`, StateQueued, assignee, nowMS(), taskID, agent, StateClaimed, StateWorking)
+	if err != nil {
+		return nil, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		if _, err := d.GetTask(taskID); err != nil {
+			return nil, err
+		}
+		return nil, ErrTaskNotOwned
+	}
+	return d.GetTask(taskID)
+}
+
+// ExpiringTasks lists held tasks whose lease ends before the given time.
+func (d *DB) ExpiringTasks(before time.Time) ([]Task, error) {
+	rows, err := d.conn.Query(`SELECT `+taskColumns+` FROM tasks WHERE state IN (?, ?) AND lease_until < ?`,
+		StateClaimed, StateWorking, before.UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Task
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+// ExtendLease moves the end of a lease without counting as news about the task.
+func (d *DB) ExtendLease(taskID, agent string, until time.Time) error {
+	_, err := d.conn.Exec(`UPDATE tasks SET lease_until = ? WHERE id = ? AND owner = ? AND state IN (?, ?)`,
+		until.UnixMilli(), taskID, agent, StateClaimed, StateWorking)
+	return err
 }
 
 // ClaimTask atomically claims (or renews) a task for agent. It refuses a task
@@ -786,15 +954,12 @@ func (d *DB) ClaimTask(taskID, agent string, leaseSeconds int) (*Task, error) {
 		return nil, fmt.Errorf("%w: it is already done", ErrTaskTaken)
 	}
 
-	if dependsOn != "" {
-		var depState string
-		err := tx.QueryRow(`SELECT state FROM tasks WHERE id = ?`, dependsOn).Scan(&depState)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && depState != StateDone) {
-			return nil, ErrTaskBlocked
-		}
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return nil, err
-		}
+	waiting, err := unfinished(tx, dependsOn)
+	if err != nil {
+		return nil, err
+	}
+	if len(waiting) > 0 {
+		return nil, fmt.Errorf("%w that is not done: %s", ErrTaskBlocked, strings.Join(waiting, ", "))
 	}
 
 	expires := now + int64(leaseSeconds)*1000
@@ -1259,7 +1424,10 @@ CREATE TABLE IF NOT EXISTS tasks (
 	owner TEXT,
 	lease_until INTEGER,
 	created_at INTEGER NOT NULL,
-	updated_at INTEGER NOT NULL
+	updated_at INTEGER NOT NULL,
+	priority INTEGER NOT NULL DEFAULT 2,
+	assignee TEXT NOT NULL DEFAULT '',
+	project TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS file_locks (

@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"strconv"
 	"sync"
@@ -166,26 +165,4 @@ func (s *Server) handleUnread(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-}
-
-// claimNext claims the oldest queued task that is free and unblocked.
-func claimNext(d *db.DB, thread, agent string, lease int) (*db.Task, error) {
-	list, err := d.ListTasks(thread, db.StateQueued)
-	if err != nil {
-		return nil, err
-	}
-	for i := len(list) - 1; i >= 0; i-- {
-		t, err := d.ClaimTask(list[i].ID, agent, lease)
-		if err == nil {
-			return t, nil
-		}
-		if !errors.Is(err, db.ErrTaskTaken) && !errors.Is(err, db.ErrTaskBlocked) {
-			return nil, err
-		}
-	}
-	msg := "no free task"
-	if len(list) > 0 {
-		msg += fmt.Sprintf("; %d queued but waiting on others", len(list))
-	}
-	return nil, &boardError{code: http.StatusNotFound, msg: msg}
 }

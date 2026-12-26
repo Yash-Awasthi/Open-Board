@@ -160,18 +160,3 @@ func (s *Server) startWaiting(key string) func() {
 		}
 	}
 }
-
-// unblockedBy lists the queued tasks that were waiting for a finished one.
-func unblockedBy(d *db.DB, taskID string) []string {
-	list, err := d.ListTasks("", db.StateQueued)
-	if err != nil {
-		return nil
-	}
-	var ids []string
-	for i := len(list) - 1; i >= 0; i-- {
-		if list[i].DependsOn == taskID {
-			ids = append(ids, list[i].ID)
-		}
-	}
-	return ids
-}

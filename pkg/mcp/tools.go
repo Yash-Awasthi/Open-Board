@@ -27,6 +27,10 @@ const (
 	maxWait     = 290 // seconds; the broker caps a single long-poll at 300
 )
 
+// remoteLease is the seconds a client on HTTP holds a task. The board cannot see
+// whether it still runs, so nothing renews the lease between its calls.
+const remoteLease = 1800
+
 // maxReadBytes keeps one inbox read under the clients' result limits.
 const maxReadBytes = 12000
 
@@ -69,9 +73,6 @@ func hidden(r rune) bool {
 // advertise to this client.
 func toolDefinitions(opts Options, maxWait int) []map[string]any {
 	tool := func(name, description string, props map[string]any, required ...string) map[string]any {
-		if required == nil {
-			required = []string{}
-		}
 		write := IsWrite(name)
 		if write && opts.Approval != nil {
 			props["confirm"] = map[string]any{
@@ -82,16 +83,15 @@ func toolDefinitions(opts Options, maxWait int) []map[string]any {
 		// Only a connector can destroy something or leave this machine. Clients
 		// ask the user before every call of a tool that claims either.
 		outside := name == "board_connector_call"
-		return map[string]any{
-			"name":        name,
-			"description": description,
-			"inputSchema": map[string]any{
-				"type":       "object",
-				"properties": props,
-				"required":   required,
-			},
-			"annotations": map[string]any{"readOnlyHint": !write, "destructiveHint": outside, "openWorldHint": outside},
+		hints := map[string]any{"readOnlyHint": !write, "openWorldHint": outside}
+		if write {
+			hints["destructiveHint"] = outside // means nothing on a tool that only reads
 		}
+		schema := map[string]any{"type": "object", "properties": props}
+		if len(required) > 0 {
+			schema["required"] = required
+		}
+		return map[string]any{"name": name, "description": description, "inputSchema": schema, "annotations": hints}
 	}
 	plain := func(kind string) map[string]any { return map[string]any{"type": kind} }
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
@@ -119,16 +119,18 @@ func toolDefinitions(opts Options, maxWait int) []map[string]any {
 				"room":  str("Only this room's tasks"),
 				"state": str("List tasks in this state: queued, claimed, working, done or failed"),
 			}),
-		tool("board_task", "Add, claim or update a task. claim without id takes the next free one.",
+		tool("board_task", "Add, claim, show or update a task. claim without id takes the next free one; release hands it back.",
 			map[string]any{
-				"op":       map[string]any{"type": "string", "enum": []string{"add", "claim", "working", "done", "fail"}},
+				"op":       map[string]any{"type": "string", "enum": []string{"add", "claim", "show", "working", "done", "fail", "release"}},
 				"id":       str("Task id"),
 				"title":    str("For add"),
 				"room":     room,
-				"after":    str("For add: id of the task it depends on"),
-				"contract": str("For add: interface to deliver"),
-				"note":     str("What changed, or why it failed"),
-				"lease":    num("Seconds, 30-3600, default 300"),
+				"after":    str("For add: ids it depends on"),
+				"contract": str("Interface to deliver"),
+				"priority": num("0 urgent to 3, default 2"),
+				"to":       str("Who should do it"),
+				"note":     str("What changed, why it failed, or what is left"),
+				"wait":     num("For claim: seconds"),
 			}, "op"),
 		tool("board_lock", "Lock files or folders before editing them. release frees them; without paths, all yours.",
 			map[string]any{
@@ -176,13 +178,21 @@ func or(v, fallback string) string {
 	return strings.TrimSpace(v)
 }
 
+// showsTask finds the one use of board_task that changes nothing.
+func showsTask(name string, raw json.RawMessage) bool {
+	var a struct{ Op string }
+	return name == "board_task" && json.Unmarshal(raw, &a) == nil && a.Op == "show"
+}
+
 func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage) (string, error) {
 	c := s.c
 	if c == nil {
 		return "", fmt.Errorf("no broker configured")
 	}
-	if text, stop, err := gateWrite(name, raw, s.opts); stop {
-		return text, err
+	if !showsTask(name, raw) {
+		if text, stop, err := gateWrite(name, raw, s.opts); stop {
+			return text, err
+		}
 	}
 	// confirm belongs to the approval step above, not to any tool.
 	var args map[string]json.RawMessage
@@ -295,12 +305,7 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 	if quiet := among(posts.quiet); len(quiet) > 0 {
 		sent += "\nhas old mail unread, so may be slow: @" + strings.Join(quiet, " @")
 	}
-	if len(away) > 0 {
-		sent += "\nnot here now, will read it later: @" + strings.Join(away, " @") + s.namesakes(ctx, away)
-	}
-	if len(unknown) > 0 {
-		sent += "\nnobody called @" + strings.Join(unknown, " or @") + " has joined" + s.whoIsHere(ctx)
-	}
+	sent += s.unreached(ctx, away, unknown)
 	// Nobody who is away can answer, so waiting for them only burns time.
 	if a.Wait <= 0 || len(away)+len(unknown) == len(names) {
 		return sent, nil
@@ -338,6 +343,17 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 		return sent + "; no reply yet", nil
 	}
 	return formatEvents(got) + "\n(no reply from @" + strings.Join(names, ", @") + " yet)", nil
+}
+
+// unreached warns about recipients who are not running or never joined.
+func (s *session) unreached(ctx context.Context, away, unknown []string) (text string) {
+	if len(away) > 0 {
+		text += "\nnot here now, will read it later: @" + strings.Join(away, " @") + s.namesakes(ctx, away)
+	}
+	if len(unknown) > 0 {
+		text += "\nnobody called @" + strings.Join(unknown, " or @") + " has joined" + s.whoIsHere(ctx)
+	}
+	return text
 }
 
 func (s *session) read(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -569,15 +585,14 @@ func (s *session) status(ctx context.Context, raw json.RawMessage) (string, erro
 	var out struct {
 		Agents  []agentRow  `json:"agents"`
 		Tasks   []taskRow   `json:"tasks"`
+		More    int         `json:"more"`
+		Closed  int         `json:"closed"`
 		Locks   []lockRow   `json:"locks"`
 		Threads []threadRow `json:"threads"`
 	}
-	q := url.Values{}
+	q := url.Values{"state": {or(a.State, "open")}, "limit": {fmt.Sprint(maxTaskLines)}}
 	if a.Room != "" {
 		q.Set("thread", a.Room)
-	}
-	if a.State != "" {
-		q.Set("state", a.State)
 	}
 	for _, path := range []string{"/api/agents", "/api/tasks?" + q.Encode(), "/api/locks", "/api/threads"} {
 		if err := s.c.call(ctx, http.MethodGet, path, nil, &out); err != nil {
@@ -585,7 +600,7 @@ func (s *session) status(ctx context.Context, raw json.RawMessage) (string, erro
 		}
 	}
 	parts := []string{formatAgents(out.Agents, s.me(), time.Now())}
-	for _, part := range []string{formatTasks(out.Tasks, a.State != ""), s.formatLocks(out.Locks), formatThreads(out.Threads)} {
+	for _, part := range []string{formatTasks(out.Tasks, out.More, out.Closed, s.project()), s.formatLocks(out.Locks), formatThreads(out.Threads)} {
 		if part != "" {
 			parts = append(parts, part)
 		}
@@ -595,8 +610,11 @@ func (s *session) status(ctx context.Context, raw json.RawMessage) (string, erro
 
 func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error) {
 	var a struct {
-		Op, ID, Title, Room, After, Contract, Note string
-		Lease                                      int
+		Op, ID, Title, Room, After, Contract, Note, To string
+
+		Lease    int
+		Priority *int
+		Wait     float64
 	}
 	if err := decode(raw, &a); err != nil {
 		return "", err
@@ -607,30 +625,63 @@ func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error)
 	var out struct {
 		Task      taskRow  `json:"task"`
 		Unblocked []string `json:"unblocked"`
+		Notes     []event  `json:"notes"`
+		Away      []string `json:"away"`
+		Unknown   []string `json:"unknown"`
+	}
+	// reply describes the task that a call returned, and all that came with it.
+	reply := func() string {
+		text := out.Task.line(s.project())
+		if len(out.Unblocked) > 0 {
+			text += "\nunblocked: " + strings.Join(out.Unblocked, ", ")
+		}
+		if len(out.Notes) > 0 {
+			notes, _ := formatOld(out.Notes, false)
+			text += "\n" + notes
+		}
+		return text + s.unreached(ctx, out.Away, out.Unknown)
 	}
 	post := func(path string, body map[string]any) (string, error) {
 		body["channel"] = s.c.Channel
 		if err := s.c.call(ctx, http.MethodPost, path, body, &out); err != nil {
 			return "", err
 		}
-		if len(out.Unblocked) > 0 {
-			return out.Task.line() + "\nunblocked: " + strings.Join(out.Unblocked, ", "), nil
-		}
-		return out.Task.line(), nil
+		return reply(), nil
+	}
+	get := func() error {
+		return s.c.call(ctx, http.MethodGet, "/api/tasks/get?"+url.Values{"id": {a.ID}}.Encode(), nil, &out)
 	}
 	switch a.Op {
 	case "add":
 		return post("/api/tasks", map[string]any{
 			"thread": or(a.Room, DefaultRoom), "id": a.ID, "title": a.Title, "contract": a.Contract, "depends_on": a.After,
+			"priority": a.Priority, "for": SanitizeName(a.To), "by": s.me(), "project": s.project(),
 		})
 	case "claim":
+		if a.Lease == 0 && s.c.PID == 0 {
+			a.Lease = remoteLease
+		}
+		wait := clampWait(a.Wait)
+		callCtx, cancel := context.WithTimeout(ctx, time.Duration(wait)*time.Second+callTimeout)
+		defer cancel()
+		ctx = callCtx
 		return post("/api/claim", map[string]any{
 			"task_id": a.ID, "next": a.ID == "", "thread": a.Room, "agent": s.me(), "lease": a.Lease,
+			"project": s.project(), "wait": wait,
+		})
+	case "show":
+		if err := get(); err != nil {
+			return "", err
+		}
+		return reply(), nil
+	case "release":
+		return post("/api/tasks/release", map[string]any{
+			"task_id": a.ID, "agent": s.me(), "for": SanitizeName(a.To), "note": a.Note,
 		})
 	case "done":
 		return post("/api/done", map[string]any{"task_id": a.ID, "agent": s.me(), "summary": a.Note})
 	case "working", "fail":
-		if err := s.c.call(ctx, http.MethodGet, "/api/tasks/get?"+url.Values{"id": {a.ID}}.Encode(), nil, &out); err != nil {
+		if err := get(); err != nil {
 			return "", err
 		}
 		verb := map[string]string{"working": "working", "fail": "failed"}[a.Op]
@@ -643,7 +694,7 @@ func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error)
 		}
 		return a.ID + " " + verb, nil
 	default:
-		return "", fmt.Errorf("op must be add, claim, working, done or fail")
+		return "", fmt.Errorf("op must be add, claim, show, working, done, fail or release")
 	}
 }
 

@@ -17,7 +17,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -88,6 +87,8 @@ func run(argv []string) int {
 		return cmdDone(g, rest)
 	case "fail":
 		return cmdFail(g, rest)
+	case "release":
+		return cmdRelease(g, rest)
 	case "lock":
 		return cmdLock(g, rest)
 	case "unlock":
@@ -135,12 +136,14 @@ usage:
   ob agents
   ob post <thread> <message...> [--as <agent>]
   ob tail <thread> [--after <id>] [--follow] [--limit 100]
-  ob tasks [<thread>] [--state queued|claimed|working|done|failed]
-  ob tasks create <thread> <title...> [--id <id>] [--contract <iface>] [--caps <caps>] [--depends <id>]
+  ob tasks [<thread>] [--state open|queued|claimed|working|done|failed]
+  ob tasks create <thread> <title...> [--id <id>] [--contract <iface>] [--caps <caps>] [--depends <id,id>]
+                  [--priority 0-3] [--for <agent>] [--as <agent>]
   ob claim <task-id> | --next <thread> --as <agent> [--lease 300] [--wait 10m]
   ob working <task-id> --as <agent> [note...]
   ob done <task-id> --as <agent> [summary...] [--force]
   ob fail <task-id> --as <agent> <reason...>
+  ob release <task-id> --as <agent> [--to <agent>] [note...]
   ob lock <path> [--task <id>] --as <agent>
   ob unlock <path> [--force] [--as <agent>]
   ob locks
@@ -447,11 +450,7 @@ func cmdServe(g global, args []string) int {
 	reaper := &tasks.Reaper{
 		Channels: store.Channels,
 		Reap: func(ch string) (int64, error) {
-			d, err := store.Get(ch)
-			if err != nil {
-				return 0, err
-			}
-			return d.RevertExpiredTasks()
+			return srv.ReapTasks(ch)
 		},
 		OnReclaim: func(ch string, n int64) {
 			srv.SendSystem(ch, fmt.Sprintf("reclaimed %d expired task lease(s)", n))
@@ -756,7 +755,10 @@ func cmdTasks(g global, args []string) int {
 	id := fs.String("id", "", "task id for create")
 	contract := fs.String("contract", "", "contract / interface for create")
 	caps := fs.String("caps", "", "required capabilities for create")
-	depends := fs.String("depends", "", "task id this one waits for")
+	depends := fs.String("depends", "", "task ids this one waits for, comma separated")
+	priority := fs.Int("priority", db.DefaultPriority, "0 (most urgent) to 3")
+	to := fs.String("for", "", "agent or person the task is meant for")
+	as := fs.String("as", envOr("OB_ACTOR", "human"), "who creates it")
 	pos, ok := parse(fs, args)
 	if !ok {
 		return 2
@@ -774,6 +776,7 @@ func cmdTasks(g global, args []string) int {
 		err := c.do(http.MethodPost, "/api/tasks", map[string]any{
 			"channel": g.channel, "thread": thread, "title": title,
 			"id": *id, "contract": *contract, "caps": *caps, "depends_on": *depends,
+			"priority": *priority, "for": *to, "by": *as, "project": mcp.Project("."),
 		}, &out)
 		if err != nil {
 			return fail(err)
@@ -853,57 +856,34 @@ func cmdClaim(g global, args []string) int {
 	deadline := time.Now().Add(*wait)
 	var lastErr error
 	for {
-		var taskID string
+		body := map[string]any{"channel": g.channel, "agent": *as, "lease": *lease}
 		if *next != "" {
-			id, err := nextQueued(c, *next)
-			if err != nil {
-				lastErr = err
-			} else {
-				taskID = id
-			}
+			// The broker blocks for the next task itself, within this client's timeout.
+			left := min(max(0, time.Until(deadline)), 20*time.Second)
+			body["next"], body["thread"], body["wait"] = true, *next, int(left.Seconds())
 		} else {
-			taskID = pos[0]
+			body["task_id"] = pos[0]
 		}
-		if taskID != "" {
-			var out struct {
-				Task db.Task `json:"task"`
-			}
-			err := c.do(http.MethodPost, "/api/claim", map[string]any{
-				"channel": g.channel, "task_id": taskID, "agent": *as, "lease": *lease,
-			}, &out)
-			if err == nil {
-				if g.json {
-					return printJSON(out)
-				}
-				left := tasks.NormalizeLease(*lease)
-				fmt.Printf("claimed %s  yours for %s  %s\n", out.Task.ID, shortDuration(time.Duration(left)*time.Second), out.Task.Title)
-				return 0
-			}
-			lastErr = err
+		var out struct {
+			Task  db.Task    `json:"task"`
+			Notes []db.Event `json:"notes,omitempty"`
 		}
-		if *wait <= 0 || time.Now().After(deadline) {
-			break
+		if lastErr = c.do(http.MethodPost, "/api/claim", body, &out); lastErr == nil {
+			if g.json {
+				return printJSON(out)
+			}
+			left := tasks.NormalizeLease(*lease)
+			fmt.Printf("claimed %s  yours for %s  %s\n", out.Task.ID, shortDuration(time.Duration(left)*time.Second), out.Task.Title)
+			for _, e := range out.Notes {
+				fmt.Println("  " + formatEvent(e))
+			}
+			return 0
+		}
+		if time.Now().After(deadline) {
+			return fail(lastErr)
 		}
 		time.Sleep(2 * time.Second)
 	}
-	if lastErr == nil {
-		lastErr = errors.New("no queued task to claim")
-	}
-	return fail(lastErr)
-}
-
-func nextQueued(c *apiClient, thread string) (string, error) {
-	var out struct {
-		Tasks []db.Task `json:"tasks"`
-	}
-	if err := c.do(http.MethodGet, "/api/tasks?thread="+url.QueryEscape(thread)+"&state=queued", nil, &out); err != nil {
-		return "", err
-	}
-	if len(out.Tasks) == 0 {
-		return "", fmt.Errorf("no queued tasks in %s", thread)
-	}
-	sort.Slice(out.Tasks, func(i, j int) bool { return out.Tasks[i].CreatedAt.Before(out.Tasks[j].CreatedAt) })
-	return out.Tasks[0].ID, nil
 }
 
 func cmdWorking(g global, args []string) int {
@@ -964,6 +944,33 @@ func cmdFail(g global, args []string) int {
 		return misuse("usage: ob fail <task-id> --as <agent> <reason...>")
 	}
 	return postAs(g, *as, taskThread(newAPIClient(g), pos[0]), "failed: "+pos[0]+" "+strings.Join(pos[1:], " "))
+}
+
+func cmdRelease(g global, args []string) int {
+	fs := newFlags("release")
+	as := fs.String("as", envOr("OB_ACTOR", ""), "agent name")
+	to := fs.String("to", "", "agent or person to hand it to")
+	pos, ok := parse(fs, args)
+	if !ok {
+		return 2
+	}
+	if len(pos) < 1 || *as == "" {
+		return misuse("usage: ob release <task-id> --as <agent> [--to <agent>] [note...]")
+	}
+	var out struct {
+		Task db.Task `json:"task"`
+	}
+	err := newAPIClient(g).do(http.MethodPost, "/api/tasks/release", map[string]any{
+		"channel": g.channel, "task_id": pos[0], "agent": *as, "for": *to, "note": strings.Join(pos[1:], " "),
+	}, &out)
+	if err != nil {
+		return fail(err)
+	}
+	if g.json {
+		return printJSON(out)
+	}
+	fmt.Printf("released %s  %s\n", out.Task.ID, out.Task.Title)
+	return 0
 }
 
 // taskThread posts a task update into the thread the task lives in.

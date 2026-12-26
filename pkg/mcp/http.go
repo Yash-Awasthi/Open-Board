@@ -123,7 +123,14 @@ func (h *HTTPHandler) post(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !batch && !reqs[0].isNotification() && h.postStateless(w, r, reqs[0]) {
+		return
+	}
+
 	sid := r.Header.Get("Mcp-Session-Id")
+	if strings.Contains(sid, ":") {
+		sid = "" // a stateless name, which only its own requests may use
+	}
 	sess := h.lookup(sid)
 	isInit := len(reqs) == 1 && reqs[0].Method == "initialize"
 	if sess == nil {
@@ -207,6 +214,12 @@ func (h *HTTPHandler) store(s *session) string {
 	var b [16]byte
 	_, _ = rand.Read(b[:])
 	id := hex.EncodeToString(b[:])
+	h.keep(id, s)
+	return id
+}
+
+// keep remembers a session, and forgets those long idle.
+func (h *HTTPHandler) keep(id string, s *session) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.sessions == nil {
@@ -219,5 +232,4 @@ func (h *HTTPHandler) store(s *session) string {
 		}
 	}
 	h.sessions[id] = &httpSession{sess: s, seen: now}
-	return id
 }

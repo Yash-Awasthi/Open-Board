@@ -22,6 +22,9 @@ func TestMigrateV2(t *testing.T) {
 		ALTER TABLE agents DROP COLUMN session;
 		ALTER TABLE agents DROP COLUMN host_pid;
 		ALTER TABLE agents DROP COLUMN folder;
+		ALTER TABLE tasks DROP COLUMN priority;
+		ALTER TABLE tasks DROP COLUMN assignee;
+		ALTER TABLE tasks DROP COLUMN project;
 		PRAGMA user_version = 2;`); err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +52,11 @@ func TestMigrateV3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.conn.Exec(`ALTER TABLE agents DROP COLUMN folder; PRAGMA user_version = 3;`); err != nil {
+	if _, err := d.conn.Exec(`ALTER TABLE agents DROP COLUMN folder;
+		ALTER TABLE tasks DROP COLUMN priority;
+		ALTER TABLE tasks DROP COLUMN assignee;
+		ALTER TABLE tasks DROP COLUMN project;
+		PRAGMA user_version = 3;`); err != nil {
 		t.Fatal(err)
 	}
 	d.Close()
@@ -59,6 +66,33 @@ func TestMigrateV3(t *testing.T) {
 	defer d.Close()
 	if _, err := d.ListAgents(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// A version 4 board keeps its tasks, which gain the usual priority.
+func TestMigrateV4(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "board.sqlite")
+	d, err := OpenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CreateTask("T1", "c", "s", "parse", "", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.conn.Exec(`
+		ALTER TABLE tasks DROP COLUMN priority;
+		ALTER TABLE tasks DROP COLUMN assignee;
+		ALTER TABLE tasks DROP COLUMN project;
+		PRAGMA user_version = 4;`); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+	if d, err = OpenFile(path); err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	if got, err := d.GetTask("T1"); err != nil || got.Title != "parse" || got.Priority != DefaultPriority || got.Assignee != "" {
+		t.Fatalf("task: %+v %v", got, err)
 	}
 }
 

@@ -154,6 +154,7 @@ func (s *Server) Handler(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/agents/run", s.handleAgentRun)
 	mux.HandleFunc("/api/agents/terminate", s.handleAgentTerminate)
 	mux.HandleFunc("/api/tasks/requeue", s.handleTaskRequeue)
+	mux.HandleFunc("/api/tasks/release", s.handleTaskRelease)
 	mux.HandleFunc("/api/join", s.handleJoin)
 	mux.HandleFunc("/api/connectors", s.handleConnectors)
 	mux.HandleFunc("/api/connectors/tools", s.handleConnectorTools)
@@ -255,7 +256,7 @@ func writeBoardErr(w http.ResponseWriter, err error) {
 	case errors.Is(err, db.ErrTaskTaken):
 		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, db.ErrTaskBlocked):
-		writeErr(w, http.StatusConflict, "task is waiting on a dependency that is not done")
+		writeErr(w, http.StatusConflict, err.Error())
 	case errors.Is(err, db.ErrTaskNotOwned):
 		writeErr(w, http.StatusConflict, "task is not yours to change")
 	case errors.Is(err, db.ErrTaskExists):
@@ -382,13 +383,10 @@ func (s *Server) handleOverview(w http.ResponseWriter, r *http.Request) {
 		writeBoardErr(w, err)
 		return
 	}
-	taskList, err := d.ListTasks("", "")
+	taskList, err := d.RecentTasks(200)
 	if err != nil {
 		writeBoardErr(w, err)
 		return
-	}
-	if len(taskList) > 200 {
-		taskList = taskList[:200]
 	}
 	lockList, err := d.ListLocks()
 	if err != nil {
@@ -984,7 +982,14 @@ type taskRequest struct {
 	Title    string `json:"title"`
 	Contract string `json:"contract"`
 	Caps     string `json:"caps"`
+	// Depends holds one or more task ids, comma separated.
 	Depends  string `json:"depends_on"`
+	Priority *int   `json:"priority"`
+	// For names the agent or person the task is meant for, who is told if By,
+	// its author, is given too.
+	For     string `json:"for"`
+	By      string `json:"by"`
+	Project string `json:"project"`
 }
 
 func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
@@ -1001,10 +1006,26 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			writeBoardErr(w, err)
 			return
 		}
+		out := map[string]any{"channel": channel}
+		if limit, _ := strconv.Atoi(r.URL.Query().Get("limit")); limit > 0 && len(list) > limit {
+			out["more"] = len(list) - limit
+			list = list[:limit]
+		}
+		if err := d.FillWaiting(list); err != nil {
+			writeBoardErr(w, err)
+			return
+		}
 		if list == nil {
 			list = []db.Task{}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"channel": channel, "tasks": list})
+		out["tasks"] = list
+		if state == db.StateOpen {
+			if out["closed"], err = d.CountTasks(thread, true); err != nil {
+				writeBoardErr(w, err)
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, out)
 	case http.MethodPost:
 		var req taskRequest
 		if !decodeBody(w, r, &req) {
@@ -1024,7 +1045,12 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.Broadcast(envelope{Channel: channel, Type: "task.updated", Task: t})
-		writeJSON(w, http.StatusCreated, map[string]any{"task": t})
+		out := map[string]any{"task": t}
+		if by := strings.TrimSpace(req.By); t.Assignee != "" && by != "" {
+			s.tell(d, channel, t, by, "note", fmt.Sprintf("note: @%s task %s is for you: %s", t.Assignee, t.ID, t.Title), out)
+		}
+		s.notifyPost() // someone may be waiting for a task
+		writeJSON(w, http.StatusCreated, out)
 	default:
 		requireMethod(w, r, http.MethodGet, http.MethodPost)
 	}
@@ -1036,34 +1062,50 @@ func (s *Server) createTask(d *db.DB, channel string, req taskRequest) (*db.Task
 	if err := refuseCredentials(req.Title, req.Contract); err != nil {
 		return nil, err
 	}
-	depends := strings.TrimSpace(req.Depends)
-	if depends != "" {
+	depends := db.SplitDeps(req.Depends)
+	for _, id := range depends {
 		// A task waiting on a name nobody created could never be claimed.
-		if _, err := d.GetTask(depends); errors.Is(err, db.ErrTaskNotFound) {
-			return nil, badRequest("there is no task %s to depend on", strconv.Quote(depends))
+		if _, err := d.GetTask(id); errors.Is(err, db.ErrTaskNotFound) {
+			return nil, badRequest("there is no task %s to depend on", strconv.Quote(id))
 		} else if err != nil {
 			return nil, err
 		}
 	}
-	if id := strings.TrimSpace(req.ID); id != "" {
-		if !validName(id, 80) {
+	task := db.Task{ID: strings.TrimSpace(req.ID), Channel: channel, Thread: req.Thread, Title: req.Title,
+		ContractInterface: req.Contract, RequiredCaps: req.Caps, DependsOn: strings.Join(depends, ","),
+		Priority: db.DefaultPriority, Project: strings.TrimSpace(req.Project)}
+	if req.Priority != nil {
+		if task.Priority = *req.Priority; task.Priority < 0 || task.Priority > 3 {
+			return nil, badRequest("priority runs from 0, the most urgent, to 3")
+		}
+	}
+	var err error
+	if task.Assignee, err = assignee(req.For); err != nil {
+		return nil, err
+	}
+	add := func() (*db.Task, error) {
+		t, err := d.AddTask(task)
+		if err != nil {
+			return nil, err
+		}
+		list := []db.Task{*t}
+		return &list[0], d.FillWaiting(list)
+	}
+	if task.ID != "" {
+		if !validName(task.ID, 80) || strings.Contains(task.ID, ",") {
 			return nil, badRequest("task id is not valid")
 		}
-		return d.CreateTask(id, channel, req.Thread, req.Title, req.Contract, req.Caps, depends)
+		return add()
 	}
 
-	base := 1
-	if list, err := d.ListTasks(req.Thread, ""); err == nil {
-		base = len(list) + 1
+	count, err := d.CountTasks(req.Thread, false)
+	if err != nil {
+		return nil, err
 	}
-	for i := 0; i < 100; i++ {
-		candidate := fmt.Sprintf("%s.T%d", req.Thread, base+i)
-		t, err := d.CreateTask(candidate, channel, req.Thread, req.Title, req.Contract, req.Caps, depends)
-		if err == nil {
-			return t, nil
-		}
-		if !errors.Is(err, db.ErrTaskExists) {
-			return nil, err
+	for i := 1; i <= 100; i++ {
+		task.ID = fmt.Sprintf("%s.T%d", req.Thread, count+i)
+		if t, err := add(); !errors.Is(err, db.ErrTaskExists) {
+			return t, err
 		}
 	}
 	return nil, fmt.Errorf("could not allocate a task id in %s", req.Thread)
@@ -1087,7 +1129,17 @@ func (s *Server) handleTaskGet(w http.ResponseWriter, r *http.Request) {
 		writeBoardErr(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"task": t})
+	notes, err := d.TaskNotes(t, 10)
+	if err != nil {
+		writeBoardErr(w, err)
+		return
+	}
+	list := []db.Task{*t}
+	if err := d.FillWaiting(list); err != nil {
+		writeBoardErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"task": list[0], "notes": notes})
 }
 
 func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
@@ -1105,6 +1157,10 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 		Lease   int    `json:"lease"`
 		Next    bool   `json:"next"`
 		Thread  string `json:"thread"`
+		// Project keeps next to the tasks of one repository; Wait is how many
+		// seconds next may block for a task to come free.
+		Project string `json:"project"`
+		Wait    int    `json:"wait"`
 	}
 	if !decodeBody(w, r, &req) {
 		return
@@ -1118,7 +1174,8 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 	if req.TaskID != "" {
 		t, err = d.ClaimTask(req.TaskID, req.Agent, tasks.NormalizeLease(req.Lease))
 	} else {
-		t, err = claimNext(d, req.Thread, req.Agent, tasks.NormalizeLease(req.Lease))
+		t, err = s.claimNext(r.Context(), d, nextTask{thread: req.Thread, project: req.Project, agent: req.Agent,
+			lease: tasks.NormalizeLease(req.Lease), wait: time.Duration(min(max(req.Wait, 0), 300)) * time.Second})
 	}
 	if err != nil {
 		writeBoardErr(w, err)
@@ -1126,7 +1183,12 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = d.SetAgentState(req.Agent, "working")
 	s.Broadcast(envelope{Channel: channel, Type: "task.updated", Task: t})
-	writeJSON(w, http.StatusOK, map[string]any{"task": t})
+	out := map[string]any{"task": t}
+	// Best effort: the claim stands without what earlier holders wrote.
+	if notes, err := d.TaskNotes(t, 3); err == nil {
+		out["notes"] = notes
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) handleRenew(w http.ResponseWriter, r *http.Request) {

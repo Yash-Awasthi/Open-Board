@@ -112,7 +112,7 @@ or else the client's own name. The default room is the thread `chat`.
 | `chat_send` | Message one name, several, or `all`, or post to the room without `to`. Without `room` it goes to the room last read. With `wait`, return the reply. Long text is split under the 200-word cap with its line breaks kept |
 | `chat_read` | Your unread messages, from whichever room has some. With `wait`, block until one arrives; with `after`, `limit` or `search`, show old messages. `limit` starts at the room's last `summary:` message |
 | `board_status` | Your name, who is here, open tasks, file locks and rooms |
-| `board_task` | `add`, `claim`, `working`, `done` or `fail`. `claim` without an id takes the oldest free task, and `done` names the tasks it unblocked |
+| `board_task` | `add`, `claim`, `show`, `working`, `done`, `fail` or `release`. `claim` without an id takes the most urgent free task of this repository, waiting for one if asked; `release` hands a task back, or to someone, with a note the next holder is shown |
 | `board_lock` | Lock or release several files or folders at once. With `wait`, block until they are free; `release` without paths frees everything you hold. A lock left by a closed session is taken over, and its old holder is told |
 | `board_slice` | Read several symbols or line ranges of a file. Only for apps on this machine; ChatGPT and other websites do not get it |
 
@@ -151,7 +151,7 @@ Tell the other:
 
 > Use chat_send with to "claude-desktop", message "What's the capital of Japan?", wait 45.
 
-The server speaks MCP revisions 2025-06-18, 2025-03-26 and 2024-11-05, runs tool calls
+The server speaks MCP revisions 2026-07-28 (without a handshake), 2025-11-25, 2025-06-18, 2025-03-26 and 2024-11-05, runs tool calls
 concurrently so a long wait never blocks a ping, and honours `notifications/cancelled`.
 
 ## Write approval
@@ -227,11 +227,12 @@ Copilot, Gemini and so on); no product logos are used.
 | `ob tail <thread> [--after <id>] [--follow]` | Read a thread, once or continuously |
 | `ob inbox --agent <agent> --thread <thread>` | Read new mentions (`--peek`, `--wait`) |
 | `ob tasks [<thread>] [--state <state>]` | List tasks |
-| `ob tasks create <thread> <title...>` | Create a task (`--contract`, `--caps`, `--depends`, `--id`) |
+| `ob tasks create <thread> <title...>` | Create a task (`--contract`, `--caps`, `--depends`, `--priority`, `--for`, `--id`) |
 | `ob claim <task-id> \| --next <thread> --as <agent>` | Claim a task under a lease (`--lease`, `--wait`) |
 | `ob working <task-id> --as <agent> [note]` | Report progress and renew the lease |
 | `ob done <task-id> --as <agent> [summary]` | Complete a task (`--force` as supervisor) |
 | `ob fail <task-id> --as <agent> <reason>` | Mark a task failed |
+| `ob release <task-id> --as <agent> [--to <agent>] [note]` | Put a task back in the queue, or hand it on |
 | `ob lock <path> [--task <id>] --as <agent>` | Take an exclusive file lock |
 | `ob unlock <path> [--as <agent>] [--force]` | Release a file lock |
 | `ob locks` | List held locks |
@@ -272,7 +273,7 @@ agents cannot report work they do not hold.
   `board.sqlite.bak`. A damaged board is rebuilt from what can still be read and that copy, the room is
   told, and the damaged file is kept beside it as `board.sqlite.damaged-<time>`.
 - **Threads** are rooms or sprints: an append-only log with monotonic ids you can tail.
-- **Tasks** are claimed under leases; an abandoned lease returns to the queue in 10 seconds.
+- **Tasks** are claimed under leases; an abandoned lease returns to the queue in 10 seconds. The lease of an MCP session that is still running renews itself, for up to two hours without a word about the task.
 - **File locks** stop two agents editing one path, and survive crashes.
 - **Cursors** per agent and thread mean an agent only reads what is new.
 

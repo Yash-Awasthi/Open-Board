@@ -100,7 +100,7 @@ func (s *Server) handleAgentRun(w http.ResponseWriter, r *http.Request) {
 
 	prompt := strings.TrimSpace(req.Prompt)
 	if prompt == "" {
-		prompt = taskPrompt(t, channel)
+		prompt = taskPrompt(t, channel) + "\n" + earlierNotes(d, t)
 	}
 	p, err := s.Supervisor.StartTask(agent, t.ID, nil, channel, t.Thread, prompt)
 	if err != nil {

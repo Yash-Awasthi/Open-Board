@@ -1,0 +1,139 @@
+package api
+
+import (
+	"context"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Yash-Awasthi/open-board/pkg/db"
+)
+
+func taskBoard(t *testing.T) (*Server, *db.DB) {
+	t.Helper()
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { store.Close() })
+	d, err := store.Get("default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewServer(store, "default"), d
+}
+
+func add(t *testing.T, d *db.DB, task db.Task) {
+	t.Helper()
+	task.Channel, task.Thread = "default", "s"
+	if _, err := d.AddTask(task); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestARunningSessionKeepsItsTask(t *testing.T) {
+	s, d := taskBoard(t)
+	if err := d.UpsertAgent("live", "", os.Getpid(), "working"); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.BindAgent("live", "", os.Getppid(), ""); err != nil {
+		t.Fatal(err)
+	}
+	for id, owner := range map[string]string{"kept": "live", "lost": "cli"} {
+		add(t, d, db.Task{ID: id, Title: id})
+		if _, err := d.ClaimTask(id, owner, 30); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.ExtendLease(id, owner, time.Now().Add(-time.Second)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := s.ReapTasks("default"); err != nil || n != 1 {
+		t.Fatalf("reaped %d, %v; want 1", n, err)
+	}
+	for id, want := range map[string]string{"kept": db.StateClaimed, "lost": db.StateQueued} {
+		got, err := d.GetTask(id)
+		if err != nil || got.State != want {
+			t.Errorf("%s is %v, %v; want %s", id, got, err, want)
+		}
+	}
+	if got, _ := d.GetTask("kept"); got.LeaseUntil == nil || time.Until(*got.LeaseUntil) < 4*time.Minute {
+		t.Errorf("the lease should be renewed: %v", got.LeaseUntil)
+	}
+
+	defer func(d time.Duration) { longestSilence = d }(longestSilence)
+	longestSilence = 0
+	if err := d.ExtendLease("kept", "live", time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.ReapTasks("default"); err != nil || n != 1 {
+		t.Fatalf("a session silent for too long keeps its task: %d, %v", n, err)
+	}
+}
+
+func TestNextTaskStaysInTheProject(t *testing.T) {
+	s, d := taskBoard(t)
+	add(t, d, db.Task{ID: "web", Title: "x", Project: "me/web"})
+	add(t, d, db.Task{ID: "any", Title: "x"})
+	next := func(want nextTask) (string, error) {
+		want.agent, want.lease = "a", 300
+		got, err := s.claimNext(context.Background(), d, want)
+		if err != nil {
+			return "", err
+		}
+		return got.ID, nil
+	}
+	if id, err := next(nextTask{project: "me/api"}); id != "any" {
+		t.Fatalf("got %q, %v", id, err)
+	}
+	if _, err := next(nextTask{project: "me/api"}); err == nil || !strings.Contains(err.Error(), "1 in other projects") {
+		t.Fatalf("another project's task: %v", err)
+	}
+	if id, err := next(nextTask{project: "me/api", thread: "s"}); id != "web" {
+		t.Fatalf("naming the room takes any task in it: %q, %v", id, err)
+	}
+}
+
+func TestAnAbandonedWaitClaimsNothing(t *testing.T) {
+	s, d := taskBoard(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := s.claimNext(ctx, d, nextTask{agent: "a", lease: 300, wait: time.Minute})
+		done <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	if err := <-done; err == nil {
+		t.Fatal("a cancelled wait should fail")
+	}
+	add(t, d, db.Task{ID: "x", Title: "x"})
+	if _, err := s.claimNext(ctx, d, nextTask{agent: "a", lease: 300}); err == nil {
+		t.Fatal("nobody is left to do the work")
+	}
+}
+
+func TestOpenTasksLeaveOutTheClosedOnes(t *testing.T) {
+	_, d := taskBoard(t)
+	for _, id := range []string{"a", "b", "c"} {
+		add(t, d, db.Task{ID: id, Title: id, Priority: 2})
+	}
+	add(t, d, db.Task{ID: "first", Title: "x", Priority: 0})
+	if _, err := d.CompleteTask("c", "", true); err != nil {
+		t.Fatal(err)
+	}
+	open, err := d.ListTasks("", db.StateOpen)
+	if err != nil || len(open) != 3 || open[0].ID != "first" {
+		t.Fatalf("open: %v, %v", open, err)
+	}
+	if n, err := d.CountTasks("s", true); err != nil || n != 1 {
+		t.Fatalf("closed: %d, %v", n, err)
+	}
+	if n, err := d.CountTasks("elsewhere", false); err != nil || n != 0 {
+		t.Fatalf("another room: %d, %v", n, err)
+	}
+	if recent, err := d.RecentTasks(4); err != nil || recent[3].ID != "c" {
+		t.Fatalf("closed tasks come last: %v, %v", recent, err)
+	}
+}
