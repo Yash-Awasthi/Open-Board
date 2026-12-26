@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -74,12 +75,13 @@ func toolDefinitions(opts Options, maxWait int) []map[string]any {
 				"room":    room,
 				"wait":    num(fmt.Sprintf("Seconds, max %d", maxWait)),
 			}, "message"),
-		tool("chat_read", "Read your unread messages. With wait, block until one arrives. With after or limit, show room history instead.",
+		tool("chat_read", "Read your unread messages. With wait, block until one arrives. With after, limit or search, show old messages instead.",
 			map[string]any{
-				"room":  room,
-				"wait":  num(fmt.Sprintf("Seconds, max %d", maxWait)),
-				"after": num("Message id"),
-				"limit": num("Max 200"),
+				"room":   room,
+				"wait":   num(fmt.Sprintf("Seconds, max %d", maxWait)),
+				"after":  num("Message id"),
+				"limit":  num("Max 200"),
+				"search": str("Text to find in any room"),
 			}),
 		tool("board_status", "Who is here, open tasks, file locks and rooms.",
 			map[string]any{
@@ -97,10 +99,11 @@ func toolDefinitions(opts Options, maxWait int) []map[string]any {
 				"note":     str("What changed, or why it failed"),
 				"lease":    num("Seconds, 30-3600, default 300"),
 			}, "op"),
-		tool("board_lock", "Lock files before editing them, or release them.",
+		tool("board_lock", "Lock files or folders before editing them, or release them.",
 			map[string]any{
 				"paths":   map[string]any{"type": "array", "items": plain("string")},
 				"release": plain("boolean"),
+				"wait":    num("Seconds to wait for a path someone holds"),
 				"task":    str("Task id; done releases its locks"),
 			}, "paths"),
 		tool("board_slice", "Read parts of a file by symbol or line range.",
@@ -219,18 +222,23 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 	if a.Wait > 0 && len(names) == 0 {
 		return "", fmt.Errorf("wait needs to")
 	}
-	ids, warnings, err := s.chatSend(ctx, room, names, a.Message)
+	posts, err := s.chatSend(ctx, room, names, a.Message)
 	if err != nil {
-		if len(ids) > 0 {
-			return "", fmt.Errorf("only %s was sent: %w", joinIDs(ids), err)
+		if len(posts.ids) > 0 {
+			return "", fmt.Errorf("only %s was sent: %w", joinIDs(posts.ids), err)
 		}
 		return "", err
 	}
-	sent := "sent " + joinIDs(ids)
-	for _, w := range warnings {
+	sent := "sent " + joinIDs(posts.ids)
+	for _, w := range posts.warnings {
 		sent += "\nwarning: " + w
 	}
-	if a.Wait <= 0 {
+	away := slices.DeleteFunc(slices.Clone(names), func(n string) bool { return !slices.Contains(posts.absent, n) })
+	if len(away) > 0 {
+		sent += "\nnot here now, will read it later: @" + strings.Join(away, " @")
+	}
+	// Nobody who is away can answer, so waiting for them only burns time.
+	if a.Wait <= 0 || len(away) == len(names) {
 		return sent, nil
 	}
 
@@ -272,9 +280,14 @@ func (s *session) read(ctx context.Context, raw json.RawMessage) (string, error)
 		Wait  float64
 		After int64
 		Limit int
+
+		Search string
 	}
 	if err := decode(raw, &a); err != nil {
 		return "", err
+	}
+	if a.Search != "" {
+		return s.search(ctx, a.Search, a.Limit)
 	}
 	room := or(a.Room, DefaultRoom)
 	if a.After > 0 || a.Limit > 0 {
@@ -285,7 +298,11 @@ func (s *session) read(ctx context.Context, raw json.RawMessage) (string, error)
 		return "", err
 	}
 	if len(events) == 0 {
-		return "no new messages in " + room, nil
+		text := "no new messages in " + room
+		if a.Wait > 0 {
+			text += s.othersWaiting(ctx)
+		}
+		return text, nil
 	}
 	if more {
 		return formatEvents(events) + moreUnread, nil
@@ -312,8 +329,72 @@ func (s *session) history(ctx context.Context, room string, after int64, limit i
 	if len(out.Events) == 0 {
 		return "nothing in " + room, nil
 	}
-	sort.Slice(out.Events, func(i, j int) bool { return out.Events[i].ID < out.Events[j].ID })
-	return formatEvents(out.Events), nil
+	return formatOld(out.Events, after > 0), nil
+}
+
+func (s *session) search(ctx context.Context, text string, limit int) (string, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 10
+	}
+	var out struct {
+		Events []event `json:"events"`
+	}
+	q := url.Values{"q": {text}, "limit": {fmt.Sprint(limit)}}
+	if err := s.c.call(ctx, http.MethodGet, "/api/search?"+q.Encode(), nil, &out); err != nil {
+		return "", err
+	}
+	if len(out.Events) == 0 {
+		return "nothing found", nil
+	}
+	for i := range out.Events {
+		out.Events[i].ActorID += " in " + out.Events[i].Thread
+	}
+	return formatOld(out.Events, false), nil
+}
+
+// formatOld shows past messages oldest first, dropping what would outgrow one
+// result: the latest when paging forward, otherwise the oldest.
+func formatOld(events []event, forward bool) string {
+	sort.Slice(events, func(i, j int) bool { return events[i].ID < events[j].ID })
+	size, n := 0, len(events)
+	for i := range events {
+		e := events[i]
+		if !forward {
+			e = events[len(events)-1-i]
+		}
+		if size += len(e.Content); size > maxReadBytes && i > 0 {
+			n = i
+			break
+		}
+	}
+	switch {
+	case n == len(events):
+		return formatEvents(events)
+	case forward:
+		return formatEvents(events[:n]) + fmt.Sprintf("\n(more; use after %d)", events[n-1].ID)
+	}
+	return fmt.Sprintf("(%d older left out)\n", len(events)-n) + formatEvents(events[len(events)-n:])
+}
+
+// othersWaiting points out that silence may last: agents that all wait for each
+// other never speak.
+func (s *session) othersWaiting(ctx context.Context) string {
+	var out struct {
+		Agents []agentRow `json:"agents"`
+	}
+	if s.c.call(ctx, http.MethodGet, "/api/agents", nil, &out) != nil {
+		return ""
+	}
+	var names []string
+	for _, a := range out.Agents {
+		if a.Waiting && a.Name != s.me() {
+			names = append(names, "@"+a.Name)
+		}
+	}
+	if len(names) == 0 {
+		return ""
+	}
+	return "; also waiting: " + strings.Join(names, " ")
 }
 
 func (s *session) status(ctx context.Context, raw json.RawMessage) (string, error) {
@@ -360,12 +441,16 @@ func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error)
 		return "", fmt.Errorf("%s needs id", or(a.Op, "op"))
 	}
 	var out struct {
-		Task taskRow `json:"task"`
+		Task      taskRow  `json:"task"`
+		Unblocked []string `json:"unblocked"`
 	}
 	post := func(path string, body map[string]any) (string, error) {
 		body["channel"] = s.c.Channel
 		if err := s.c.call(ctx, http.MethodPost, path, body, &out); err != nil {
 			return "", err
+		}
+		if len(out.Unblocked) > 0 {
+			return out.Task.line() + "\nunblocked: " + strings.Join(out.Unblocked, ", "), nil
 		}
 		return out.Task.line(), nil
 	}
@@ -385,12 +470,12 @@ func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error)
 			return "", err
 		}
 		verb := map[string]string{"working": "working", "fail": "failed"}[a.Op]
-		_, warnings, err := s.post(ctx, out.Task.Thread, strings.TrimSpace(verb+": "+a.ID+" "+a.Note))
+		reply, err := s.post(ctx, out.Task.Thread, strings.TrimSpace(verb+": "+a.ID+" "+a.Note))
 		if err != nil {
 			return "", err
 		}
-		if len(warnings) > 0 {
-			return "", fmt.Errorf("%s", strings.Join(warnings, "; "))
+		if len(reply.Warnings) > 0 {
+			return "", fmt.Errorf("%s", strings.Join(reply.Warnings, "; "))
 		}
 		return a.ID + " " + verb, nil
 	default:
@@ -403,12 +488,18 @@ func (s *session) lock(ctx context.Context, raw json.RawMessage) (string, error)
 		Paths   pathList
 		Release bool
 		Task    string
+		Wait    float64
 	}
 	if err := decode(raw, &a); err != nil {
 		return "", err
 	}
 	if len(a.Paths) == 0 {
 		return "", fmt.Errorf("paths is required")
+	}
+	deadline := time.Now().Add(time.Duration(clampWait(a.Wait)) * time.Second)
+	if a.Wait > 0 {
+		// Everyone waiting in the same order cannot block each other in a circle.
+		slices.Sort(a.Paths)
 	}
 	var ok, failed []string
 	for _, path := range a.Paths {
@@ -418,9 +509,12 @@ func (s *session) lock(ctx context.Context, raw json.RawMessage) (string, error)
 			q := url.Values{"path": {full}, "agent": {s.me()}}
 			err = s.c.call(ctx, http.MethodDelete, "/api/locks?"+q.Encode(), nil, nil)
 		} else {
-			err = s.c.call(ctx, http.MethodPost, "/api/locks", map[string]any{
-				"channel": s.c.Channel, "path": full, "task": a.Task, "agent": s.me(),
+			left := max(0, time.Until(deadline))
+			callCtx, cancel := context.WithTimeout(ctx, left+callTimeout)
+			err = s.c.call(callCtx, http.MethodPost, "/api/locks", map[string]any{
+				"channel": s.c.Channel, "path": full, "task": a.Task, "agent": s.me(), "wait": int(math.Ceil(left.Seconds())),
 			}, nil)
+			cancel()
 		}
 		if err != nil {
 			failed = append(failed, path+": "+err.Error())
@@ -488,34 +582,43 @@ func recipients(to string) []string {
 
 // chatSend posts message to names, or to the room when there are none,
 // splitting it under the word cap.
-func (s *session) chatSend(ctx context.Context, room string, names []string, message string) (ids []int64, warnings []string, err error) {
+func (s *session) chatSend(ctx context.Context, room string, names []string, message string) (sent posted, err error) {
 	message = strings.TrimSpace(message)
 	if message == "" {
-		return nil, nil, fmt.Errorf("message is required")
+		return sent, fmt.Errorf("message is required")
 	}
 	mentions := make([]string, len(names))
 	for i, n := range names {
 		mentions[i] = "@" + n
 	}
 	for _, part := range splitWords(message, grammar.WordCap-len(mentions)-10) {
-		id, warned, err := s.post(ctx, room, addressed(part, mentions))
+		reply, err := s.post(ctx, room, addressed(part, mentions))
 		if err != nil {
-			return ids, warnings, err
+			return sent, err
 		}
-		ids, warnings = append(ids, id), append(warnings, warned...)
+		sent.ids, sent.warnings = append(sent.ids, reply.Event.ID), append(sent.warnings, reply.Warnings...)
+		sent.absent = reply.Absent
 	}
-	return ids, warnings, nil
+	return sent, nil
 }
 
-func (s *session) post(ctx context.Context, room, content string) (int64, []string, error) {
-	var out struct {
-		Event    event    `json:"event"`
-		Warnings []string `json:"warnings"`
-	}
-	err := s.c.call(ctx, http.MethodPost, "/api/post", map[string]any{
+type posted struct {
+	ids      []int64
+	warnings []string
+	absent   []string
+}
+
+type postReply struct {
+	Event    event    `json:"event"`
+	Warnings []string `json:"warnings"`
+	Absent   []string `json:"absent"`
+}
+
+func (s *session) post(ctx context.Context, room, content string) (out postReply, err error) {
+	err = s.c.call(ctx, http.MethodPost, "/api/post", map[string]any{
 		"channel": s.c.Channel, "thread": room, "actor": s.me(), "content": content,
 	}, &out)
-	return out.Event.ID, out.Warnings, err
+	return out, err
 }
 
 // addressed puts mentions where they keep the message valid: after a status

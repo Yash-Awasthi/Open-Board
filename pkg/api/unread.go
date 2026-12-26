@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"sync"
@@ -182,5 +183,9 @@ func claimNext(d *db.DB, thread, agent string, lease int) (*db.Task, error) {
 			return nil, err
 		}
 	}
-	return nil, &boardError{code: http.StatusNotFound, msg: "no free task"}
+	msg := "no free task"
+	if len(list) > 0 {
+		msg += fmt.Sprintf("; %d queued but waiting on others", len(list))
+	}
+	return nil, &boardError{code: http.StatusNotFound, msg: msg}
 }

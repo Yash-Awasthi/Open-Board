@@ -22,6 +22,7 @@ type agentRow struct {
 	State    string    `json:"state"`
 	LastSeen time.Time `json:"last_seen"`
 	Alive    *bool     `json:"alive,omitempty"`
+	Waiting  bool      `json:"waiting"`
 }
 
 type taskRow struct {
@@ -77,6 +78,10 @@ func formatAgents(agents []agentRow, me string, now time.Time) string {
 		idle := now.Sub(a.LastSeen)
 		if a.Alive != nil && !*a.Alive || a.Alive == nil && idle > recentlyAlive {
 			offline = append(offline, "@"+a.Name)
+			continue
+		}
+		if a.Waiting {
+			lines = append(lines, "@"+a.Name+" waiting for a message")
 			continue
 		}
 		lines = append(lines, fmt.Sprintf("@%s %s, seen %s ago", a.Name, a.State, shortAge(idle)))

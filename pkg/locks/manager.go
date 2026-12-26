@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 
 	"github.com/Yash-Awasthi/open-board/pkg/db"
 )
@@ -34,8 +35,16 @@ func CanonicalPath(path string) (display, key string, err error) {
 	return display, key, nil
 }
 
+// Covers reports whether a lock on lockKey includes key: the path itself, or
+// anything in that folder.
+func Covers(lockKey, key string) bool {
+	dir := strings.TrimSuffix(lockKey, string(filepath.Separator)) + string(filepath.Separator)
+	return key == lockKey || strings.HasPrefix(key, dir)
+}
+
 // HeldError reports who holds a path.
 type HeldError struct {
+	Path   string
 	Holder *db.FileLock
 }
 
@@ -51,14 +60,33 @@ func (e *HeldError) Error() string {
 	if e.Holder.OwnerTask != "" {
 		msg += fmt.Sprintf(" (task %s)", e.Holder.OwnerTask)
 	}
+	if e.Path != "" && e.Holder.FilePath != e.Path {
+		msg += ", who holds " + e.Holder.FilePath
+	}
 	return msg
 }
 
-// Acquire takes the lock on path for agent, or reports the holder.
+// acquiring makes the overlap check and the insert one step. Only the broker
+// takes locks, so a lock within its process is enough.
+var acquiring sync.Mutex
+
+// Acquire takes the lock on a file or folder for agent, or reports the holder.
+// A folder and anything inside it conflict.
 func (m *Manager) Acquire(path, taskID, agent string) (*db.FileLock, error) {
 	display, key, err := CanonicalPath(path)
 	if err != nil {
 		return nil, err
+	}
+	acquiring.Lock()
+	defer acquiring.Unlock()
+	held, err := m.db.ListLocks()
+	if err != nil {
+		return nil, err
+	}
+	for i, l := range held {
+		if l.OwnerAgent != agent && (Covers(l.Key, key) || Covers(key, l.Key)) {
+			return nil, &HeldError{Path: display, Holder: &held[i]}
+		}
 	}
 	ok, holder, err := m.db.AcquireLock(key, display, taskID, agent)
 	if err != nil {
@@ -68,7 +96,7 @@ func (m *Manager) Acquire(path, taskID, agent string) (*db.FileLock, error) {
 		return holder, nil
 	}
 	if !ok {
-		return nil, &HeldError{Holder: holder}
+		return nil, &HeldError{Path: display, Holder: holder}
 	}
 	return &db.FileLock{FilePath: display, Key: key, OwnerTask: taskID, OwnerAgent: agent}, nil
 }

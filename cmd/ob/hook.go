@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Yash-Awasthi/open-board/pkg/mcp"
@@ -37,7 +38,8 @@ type hookAgent struct {
 
 // cmdHook answers Claude Code hooks. PreToolUse refuses an edit to a file
 // another agent has locked. Stop, run in the background, waits for mail and
-// wakes the idle session. Anything unexpected lets the session carry on.
+// wakes the idle session. SessionStart, after compaction, repeats what the agent
+// holds. Anything unexpected lets the session carry on.
 func cmdHook(g global) int {
 	var in hookInput
 	data, err := io.ReadAll(io.LimitReader(os.Stdin, 16<<20))
@@ -55,6 +57,11 @@ func cmdHook(g global) int {
 			_ = json.NewEncoder(os.Stdout).Encode(map[string]any{"hookSpecificOutput": map[string]any{
 				"hookEventName": "PreToolUse", "permissionDecision": "deny", "permissionDecisionReason": reason,
 			}})
+		}
+	case "SessionStart":
+		c.http.Timeout = 2 * time.Second
+		if text := holdings(c, in, os.Getppid()); text != "" {
+			fmt.Println(text)
 		}
 	case "Stop":
 		c.http.Timeout = 5 * time.Minute
@@ -87,6 +94,47 @@ func hookSelf(c *apiClient, in hookInput, host int) (self *hookAgent, all []hook
 		}
 	}
 	return nil, out.Agents, nil
+}
+
+// holdings names the open tasks and locks of the session's agent: ids and
+// paths only, since a title is another agent's text.
+func holdings(c *apiClient, in hookInput, host int) string {
+	self, _, err := hookSelf(c, in, host)
+	if err != nil || self == nil {
+		return ""
+	}
+	var out struct {
+		Tasks []struct{ ID, State, Owner string } `json:"tasks"`
+		Locks []struct {
+			Path  string `json:"file_path"`
+			Agent string `json:"owner_agent"`
+		} `json:"locks"`
+	}
+	if c.do(http.MethodGet, "/api/tasks", nil, &out) != nil || c.do(http.MethodGet, "/api/locks", nil, &out) != nil {
+		return ""
+	}
+	var tasks, files []string
+	for _, t := range out.Tasks {
+		if t.Owner == self.Name && (t.State == "claimed" || t.State == "working") {
+			tasks = append(tasks, t.ID)
+		}
+	}
+	for _, l := range out.Locks {
+		if l.Agent == self.Name {
+			files = append(files, l.Path)
+		}
+	}
+	text := ""
+	if len(tasks) > 0 {
+		text += " Your open tasks: " + strings.Join(tasks, ", ") + "."
+	}
+	if len(files) > 0 {
+		text += " Your locks: " + strings.Join(files, ", ") + "."
+	}
+	if text == "" {
+		return ""
+	}
+	return "Open-Board: you are @" + self.Name + "." + text
 }
 
 func lockedByOther(c *apiClient, in hookInput, host int) string {

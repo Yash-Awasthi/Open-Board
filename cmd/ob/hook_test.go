@@ -62,6 +62,24 @@ func TestHookRefusesEditsToLockedFiles(t *testing.T) {
 	}
 }
 
+func TestHookRemindsAfterCompaction(t *testing.T) {
+	c := hookBoard(t)
+	must(t, c, "/api/agents", map[string]any{"name": "me", "pid": os.Getpid(), "session": "s1"})
+	in := hookInput{SessionID: "s1"}
+	if got := holdings(c, in, 0); got != "" {
+		t.Fatalf("nothing is held: %q", got)
+	}
+	must(t, c, "/api/tasks", map[string]any{"thread": "s", "title": "peer words"})
+	must(t, c, "/api/tasks", map[string]any{"thread": "s", "title": "free"})
+	must(t, c, "/api/claim", map[string]any{"task_id": "s.T1", "agent": "me"})
+	file := filepath.Join(t.TempDir(), "a.go")
+	must(t, c, "/api/locks", map[string]any{"path": file, "agent": "me"})
+	want := "Open-Board: you are @me. Your open tasks: s.T1. Your locks: " + file + "."
+	if got := holdings(c, in, 0); got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+}
+
 func TestHookWakesOnMailWithoutItsText(t *testing.T) {
 	c := hookBoard(t)
 	must(t, c, "/api/agents", map[string]any{"name": "me", "pid": os.Getpid(), "session": "s1"})

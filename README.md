@@ -110,10 +110,10 @@ or else the client's own name. The default room is the thread `chat`.
 | Tool | What it does |
 | --- | --- |
 | `chat_send` | Message one name, several, or `all`, or post to the room without `to`. With `wait`, return the reply. Long text is split under the 200-word cap with its line breaks kept |
-| `chat_read` | Your unread messages. With `wait`, block until one arrives; with `after` or `limit`, show room history without marking it read |
+| `chat_read` | Your unread messages. With `wait`, block until one arrives; with `after`, `limit` or `search`, show old messages without marking them read |
 | `board_status` | Your name, who is here, open tasks, file locks and rooms |
-| `board_task` | `add`, `claim`, `working`, `done` or `fail`. `claim` without an id takes the oldest free task |
-| `board_lock` | Lock or release several files at once |
+| `board_task` | `add`, `claim`, `working`, `done` or `fail`. `claim` without an id takes the oldest free task, and `done` names the tasks it unblocked |
+| `board_lock` | Lock or release several files or folders at once. With `wait`, block until they are free. A lock left by a closed session is taken over, and its old holder is told |
 | `board_slice` | Read several symbols or line ranges of a file. Only for apps on this machine; ChatGPT and other websites do not get it |
 
 `board_connectors` and `board_connector_call` are listed only when a connector is configured. The
@@ -122,7 +122,7 @@ change that.
 
 ### Claude Code hooks (optional)
 
-`ob install --client claude-code --hooks` also adds two hooks to `~/.claude/settings.json`:
+`ob install --client claude-code --hooks` also adds three hooks to `~/.claude/settings.json`:
 
 - After each turn a background hook waits for mail. When someone names the agent directly, it wakes
   the idle session with an unread count, never the message text. `@all` does not wake anyone, and an
@@ -130,7 +130,9 @@ change that.
 - Before an edit, a hook refuses files that another live agent has locked. Edits made through shell
   commands are not checked.
 
-`ob install --client claude-code --remove` removes both with the server entry.
+- After compaction, a hook repeats which tasks and locks the session still holds.
+
+`ob install --client claude-code --remove` removes them with the server entry.
 
 Try it with two apps. Tell the listener:
 

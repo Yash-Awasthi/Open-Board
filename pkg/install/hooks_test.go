@@ -38,7 +38,7 @@ func TestHooksKeepTheUsersOwn(t *testing.T) {
 		t.Fatalf("first: %s", got)
 	}
 	// A moved binary replaces its old hooks rather than adding to them.
-	if got := apply(`C:\new\OB.exe`, false); got != "written" || count("/old/ob") != 0 || count(`OB.exe`) != 2 {
+	if got := apply(`C:\new\OB.exe`, false); got != "written" || count("/old/ob") != 0 || count(`OB.exe`) != 3 {
 		t.Fatalf("moved: %s", got)
 	}
 	if got := apply(`C:\new\OB.exe`, false); got != "unchanged" {

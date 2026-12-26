@@ -48,6 +48,7 @@ type Server struct {
 
 	mu      sync.Mutex
 	clients map[chan string]struct{}
+	waiting map[string]int // agents blocked on their inbox, by channel/agent
 	now     func() time.Time
 
 	postMu sync.Mutex
@@ -740,7 +741,9 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	}
 	s.maybeWake(d, channel, req.Thread, parsed.Mentions, parsed.Raw)
 
-	writeJSON(w, http.StatusCreated, map[string]any{"event": event, "warnings": warnings})
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"event": event, "warnings": warnings, "absent": s.absent(d, parsed.Mentions),
+	})
 }
 
 func friendlyTaskWarning(verb, taskID string, err error) string {
@@ -762,7 +765,7 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 	if !requireMethod(w, r, http.MethodGet) {
 		return
 	}
-	_, d, ok := s.resolve(w, r)
+	channel, d, ok := s.resolve(w, r)
 	if !ok {
 		return
 	}
@@ -783,6 +786,9 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		wait = min(n, 300)
+	}
+	if wait > 0 {
+		defer s.startWaiting(channel + "/" + agent)()
 	}
 	deadline := time.Now().Add(time.Duration(wait) * time.Second)
 	// max_bytes bounds one read so a client that truncates long results cannot
@@ -1153,7 +1159,8 @@ func (s *Server) handleDone(w http.ResponseWriter, r *http.Request) {
 		s.Broadcast(envelope{Channel: channel, Type: "system", Message: fmt.Sprintf("released %d lock(s) held by %s", released, req.TaskID)})
 	}
 	s.maybeSnapshot(channel, thread)
-	writeJSON(w, http.StatusOK, map[string]any{"task": t, "event": event, "released_locks": released})
+	writeJSON(w, http.StatusOK, map[string]any{"task": t, "event": event, "released_locks": released,
+		"unblocked": unblockedBy(d, req.TaskID)})
 }
 
 func (s *Server) handleLocks(w http.ResponseWriter, r *http.Request) {
@@ -1175,7 +1182,7 @@ func (s *Server) handleLocks(w http.ResponseWriter, r *http.Request) {
 				writeBoardErr(w, err)
 				return
 			}
-			list = slices.DeleteFunc(list, func(l db.FileLock) bool { return l.Key != key })
+			list = slices.DeleteFunc(list, func(l db.FileLock) bool { return !locks.Covers(l.Key, key) })
 		}
 		if list == nil {
 			list = []db.FileLock{}
@@ -1187,6 +1194,7 @@ func (s *Server) handleLocks(w http.ResponseWriter, r *http.Request) {
 			Path    string `json:"path"`
 			Task    string `json:"task"`
 			Agent   string `json:"agent"`
+			Wait    int    `json:"wait"`
 		}
 		if !decodeBody(w, r, &req) {
 			return
@@ -1195,7 +1203,8 @@ func (s *Server) handleLocks(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, "path and agent are required")
 			return
 		}
-		lock, err := locker.Acquire(req.Path, req.Task, req.Agent)
+		wait := time.Duration(min(max(req.Wait, 0), 300)) * time.Second
+		lock, err := s.acquireLock(r.Context(), d, channel, req.Path, req.Task, req.Agent, wait)
 		if err != nil {
 			writeBoardErr(w, err)
 			return
@@ -1224,6 +1233,7 @@ func (s *Server) handleLocks(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.Broadcast(envelope{Channel: channel, Type: "system", Message: "unlocked " + path})
+		s.notifyPost()
 		writeJSON(w, http.StatusOK, map[string]any{"unlocked": path, "force": force})
 	default:
 		requireMethod(w, r, http.MethodGet, http.MethodPost, http.MethodDelete)
@@ -1234,6 +1244,8 @@ func (s *Server) handleLocks(w http.ResponseWriter, r *http.Request) {
 type agentView struct {
 	db.Agent
 	Alive *bool `json:"alive,omitempty"`
+	// Waiting means the agent is blocked on its inbox right now.
+	Waiting bool `json:"waiting,omitempty"`
 }
 
 func agentViews(list []db.Agent) []agentView {
@@ -1329,7 +1341,13 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 			writeBoardErr(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"agents": agentViews(list), "running": processViews(s.Supervisor)})
+		views := agentViews(list)
+		s.mu.Lock()
+		for i := range views {
+			views[i].Waiting = s.waiting[channel+"/"+views[i].Name] > 0
+		}
+		s.mu.Unlock()
+		writeJSON(w, http.StatusOK, map[string]any{"agents": views, "running": processViews(s.Supervisor)})
 	case http.MethodPost:
 		var req struct {
 			Name string `json:"name"`

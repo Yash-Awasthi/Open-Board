@@ -2,11 +2,13 @@ package mcp_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Yash-Awasthi/open-board/pkg/mcp"
 )
@@ -35,7 +37,7 @@ func TestTaskLifecycle(t *testing.T) {
 	if got := task(beta, map[string]any{"op": "claim", "room": "s1"}); !strings.HasPrefix(got, "s1.T1 claimed @beta") {
 		t.Fatalf("claim without id should take the oldest free task: %q", got)
 	}
-	if got := fails(alpha, "board_task", map[string]any{"op": "claim", "room": "s1"}); !strings.Contains(got, "no free task") {
+	if got := fails(alpha, "board_task", map[string]any{"op": "claim", "room": "s1"}); !strings.Contains(got, "no free task; 1 queued but waiting") {
 		t.Fatalf("the other task is blocked: %q", got)
 	}
 	if got := fails(alpha, "board_task", map[string]any{"op": "working", "id": "s1.T1"}); !strings.Contains(got, "not held by you") {
@@ -44,7 +46,7 @@ func TestTaskLifecycle(t *testing.T) {
 	if got := task(beta, map[string]any{"op": "working", "id": "s1.T1", "note": "halfway"}); got != "s1.T1 working" {
 		t.Fatalf("working: %q", got)
 	}
-	if got := task(beta, map[string]any{"op": "done", "id": "s1.T1"}); !strings.HasPrefix(got, "s1.T1 done") {
+	if got := task(beta, map[string]any{"op": "done", "id": "s1.T1"}); !strings.HasPrefix(got, "s1.T1 done") || !strings.HasSuffix(got, "unblocked: s1.T2") {
 		t.Fatalf("done: %q", got)
 	}
 	if got := task(alpha, map[string]any{"op": "claim"}); !strings.HasPrefix(got, "s1.T2 claimed @alpha") {
@@ -99,6 +101,105 @@ func TestRelativeLockPathsUseTheClientsFolder(t *testing.T) {
 	beta := startAgent(t, ts.URL, "beta")
 	if got := fails(beta, "board_lock", map[string]any{"paths": []string{filepath.Join(here, "x.go")}}); !strings.Contains(got, "alpha") {
 		t.Fatalf("%q; lock reply %s", got, out.String())
+	}
+}
+
+func TestFolderLocks(t *testing.T) {
+	ts := realBroker(t)
+	alpha, beta := startAgent(t, ts.URL, "alpha"), startAgent(t, ts.URL, "beta")
+	dir := t.TempDir()
+	inside, beside := filepath.Join(dir, "a.go"), dir+"-other"
+
+	say(alpha, "board_lock", map[string]any{"paths": []string{dir}})
+	if got := fails(beta, "board_lock", map[string]any{"paths": []string{inside}}); !strings.Contains(got, "who holds "+dir) {
+		t.Fatalf("a folder lock should cover its files: %q", got)
+	}
+	say(beta, "board_lock", map[string]any{"paths": []string{beside}})
+	say(alpha, "board_lock", map[string]any{"paths": []string{inside}})
+	say(alpha, "board_lock", map[string]any{"paths": []string{dir}, "release": true})
+	if got := fails(beta, "board_lock", map[string]any{"paths": []string{dir}}); !strings.Contains(got, "who holds "+inside) {
+		t.Fatalf("a held file should block its folder: %q", got)
+	}
+}
+
+func TestLockWaitsForRelease(t *testing.T) {
+	ts := realBroker(t)
+	alpha, beta := startAgent(t, ts.URL, "alpha"), startAgent(t, ts.URL, "beta")
+	file := filepath.Join(t.TempDir(), "a.go")
+	say(alpha, "board_lock", map[string]any{"paths": file})
+	fails(beta, "board_lock", map[string]any{"paths": file, "wait": 1})
+
+	start := time.Now()
+	beta.send("tools/call", map[string]any{"name": "board_lock", "arguments": map[string]any{"paths": file, "wait": 60}})
+	time.Sleep(200 * time.Millisecond)
+	say(alpha, "board_lock", map[string]any{"paths": file, "release": true})
+	if got := toolText(t, beta.read()); got != "locked "+file || time.Since(start) > 3*time.Second {
+		t.Fatalf("after %s: %q", time.Since(start), got)
+	}
+}
+
+func TestAClosedSessionsLockIsTakenOver(t *testing.T) {
+	ts := realBroker(t)
+	file := filepath.Join(t.TempDir(), "a.go")
+	post := func(path, body string) {
+		t.Helper()
+		resp, err := http.Post(ts.URL+path, "application/json", strings.NewReader(body))
+		if err != nil || resp.StatusCode != http.StatusCreated {
+			t.Fatalf("%s: %v %v", path, resp, err)
+		}
+		resp.Body.Close()
+	}
+	hold := func(name string) { post("/api/locks", fmt.Sprintf(`{"path":%q,"agent":%q}`, file, name)) }
+	beta := startAgent(t, ts.URL, "beta")
+
+	// Without a host process the holder may be a person at a terminal.
+	post("/api/agents", `{"name":"cli","pid":2147483646}`)
+	hold("cli")
+	fails(beta, "board_lock", map[string]any{"paths": file})
+	post("/api/agents", `{"name":"cli","pid":2147483646,"host_pid":5}`)
+	say(beta, "board_lock", map[string]any{"paths": file})
+
+	if got := say(startAgent(t, ts.URL, "cli"), "chat_read", map[string]any{}); !strings.Contains(got, "passed to @beta") {
+		t.Fatalf("the old holder should be told: %q", got)
+	}
+}
+
+func TestSendingToSomeoneWhoIsAway(t *testing.T) {
+	ts := realBroker(t)
+	alpha := startAgent(t, ts.URL, "alpha")
+	startAgent(t, ts.URL, "beta")
+	start := time.Now()
+	got := say(alpha, "chat_send", map[string]any{"to": "ghost", "message": "hello?", "wait": 30})
+	if !strings.Contains(got, "not here now, will read it later: @ghost") || time.Since(start) > 3*time.Second {
+		t.Fatalf("after %s: %q", time.Since(start), got)
+	}
+	if got := say(alpha, "chat_send", map[string]any{"to": "beta,human,all", "message": "ask @nobody"}); strings.Contains(got, "not here") {
+		t.Fatalf("only recipients who are away should be named: %q", got)
+	}
+}
+
+func TestSearchAndWaitingAgents(t *testing.T) {
+	ts := realBroker(t)
+	alpha, beta := startAgent(t, ts.URL, "alpha"), startAgent(t, ts.URL, "beta")
+	say(alpha, "chat_send", map[string]any{"room": "s1", "message": "the parser is flaky"})
+	if got := say(beta, "chat_read", map[string]any{"search": "flaky"}); !strings.Contains(got, "@alpha in s1] the parser is flaky") {
+		t.Fatalf("search: %q", got)
+	}
+	if got := say(beta, "chat_read", map[string]any{"search": "zebra"}); got != "nothing found" {
+		t.Fatalf("empty search: %q", got)
+	}
+
+	alpha.send("tools/call", map[string]any{"name": "chat_read", "arguments": map[string]any{"wait": 3}})
+	time.Sleep(200 * time.Millisecond)
+	if got := say(beta, "board_status", map[string]any{}); !strings.Contains(got, "@alpha waiting for a message") {
+		t.Fatalf("status: %q", got)
+	}
+	if got := say(beta, "chat_read", map[string]any{"wait": 1}); !strings.Contains(got, "also waiting: @alpha") {
+		t.Fatalf("both waiting: %q", got)
+	}
+	toolText(t, alpha.read())
+	if got := say(beta, "board_status", map[string]any{}); strings.Contains(got, "waiting") {
+		t.Fatalf("the mark should clear: %q", got)
 	}
 }
 

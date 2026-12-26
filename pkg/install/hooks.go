@@ -31,12 +31,16 @@ func ApplyHooks(e Env, command string, args []string, remove, dryRun bool) Resul
 	ours := map[string]any{
 		// Waits in the background after each turn and wakes the session on mail.
 		"Stop": map[string]any{"hooks": []any{hook(map[string]any{"asyncRewake": true, "timeout": 43200})}},
+		// Compaction can drop what the agent had claimed from its memory.
+		"SessionStart": map[string]any{"matcher": "compact", "hooks": []any{hook(map[string]any{"timeout": 5})}},
 		"PreToolUse": map[string]any{"matcher": "Edit|Write|MultiEdit|NotebookEdit",
 			"hooks": []any{hook(map[string]any{"timeout": 5})}},
 	}
-	snippet, err := marshal(map[string]any{"hooks": map[string]any{
-		"Stop": []any{ours["Stop"]}, "PreToolUse": []any{ours["PreToolUse"]},
-	}})
+	shown := map[string]any{}
+	for event, group := range ours {
+		shown[event] = []any{group}
+	}
+	snippet, err := marshal(map[string]any{"hooks": shown})
 	if err != nil {
 		return manual(err)
 	}
