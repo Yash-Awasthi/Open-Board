@@ -33,6 +33,8 @@ func fakeBroker(t *testing.T) *httptest.Server {
 			w.Write([]byte(`{"agents":[{"name":"claude","state":"idle"}]}`))
 		case r.URL.Path == "/api/tasks":
 			w.Write([]byte(`{"tasks":[]}`))
+		case r.URL.Path == "/api/locks" || r.URL.Path == "/api/threads":
+			w.Write([]byte(`{}`))
 		default:
 			http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
 		}
@@ -84,11 +86,11 @@ func TestInitializeAndToolsList(t *testing.T) {
 	if init["protocolVersion"] != "2024-11-05" {
 		t.Fatalf("a client that names no version gets the oldest supported: %v", init)
 	}
-	if !strings.Contains(init["instructions"].(string), "chat_ask") {
+	if !strings.Contains(init["instructions"].(string), "chat_read") {
 		t.Fatalf("initialize should explain the chat tools: %v", init)
 	}
 	tools := responses[1]["result"].(map[string]any)["tools"].([]any)
-	if len(tools) < 10 {
+	if len(tools) != 8 {
 		t.Fatalf("expected the full tool set, got %d", len(tools))
 	}
 	for _, raw := range tools {
@@ -102,8 +104,8 @@ func TestInitializeAndToolsList(t *testing.T) {
 func TestToolsCall(t *testing.T) {
 	broker := fakeBroker(t)
 	responses := serve(t, broker.URL,
-		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_post","arguments":{"thread":"s","message":"done: T1 shipped","actor":"claude"}}}`,
-		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"chat_who","arguments":{}}}`,
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"chat_send","arguments":{"room":"s","message":"done: T1 shipped"}}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"board_status","arguments":{}}}`,
 		`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nope","arguments":{}}}`,
 	)
 	if len(responses) != 3 {

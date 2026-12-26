@@ -1,0 +1,80 @@
+package db
+
+import (
+	"fmt"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// A version 2 board gains the session columns and keeps its agents.
+func TestMigrateV2(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "board.sqlite")
+	d, err := OpenFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpsertAgent("amy", "chat", 1, "idle"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.conn.Exec(`
+		DROP INDEX idx_events_mentions;
+		ALTER TABLE agents DROP COLUMN session;
+		ALTER TABLE agents DROP COLUMN host_pid;
+		PRAGMA user_version = 2;`); err != nil {
+		t.Fatal(err)
+	}
+	d.Close()
+
+	for range 2 { // the second open finds nothing left to do
+		if d, err = OpenFile(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := d.BindAgent("amy", "s1", 7); err != nil {
+			t.Fatal(err)
+		}
+		list, err := d.ListAgents()
+		if err != nil || len(list) != 1 || list[0].Session != "s1" || list[0].HostPID != 7 {
+			t.Fatalf("agents: %+v %v", list, err)
+		}
+		d.Close()
+	}
+}
+
+// Every tool call asks for the unread count, so it must stay cheap on an old board.
+func TestUnreadIsFastOnALargeBoard(t *testing.T) {
+	d, err := OpenFile(filepath.Join(t.TempDir(), "board.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	tx, err := d.conn.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 50000 {
+		mentions := ""
+		if i%10 == 0 {
+			mentions = ",@bob,"
+		}
+		if _, err := tx.Exec(`INSERT INTO events (channel, thread, actor_id, event_type, content, mentions, created_at)
+			VALUES ('c', ?, 'amy', 'note', 'some ordinary message text', ?, 1)`, fmt.Sprintf("t%d", i%20), mentions); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	best := time.Hour
+	for range 5 {
+		start := time.Now()
+		if _, err := d.Unread("carl", false); err != nil {
+			t.Fatal(err)
+		}
+		best = min(best, time.Since(start))
+	}
+	t.Logf("unread over 50,000 events: %s", best)
+	if best > 50*time.Millisecond {
+		t.Fatalf("unread took %s", best)
+	}
+}

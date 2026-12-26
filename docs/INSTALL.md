@@ -143,9 +143,8 @@ Grok CLI also reads `~/.claude.json`, `.cursor/mcp.json` and `.mcp.json`, so a
 1. `ob install --list` — the client shows `detected yes` and the config path you expect.
 2. `ob serve` in one terminal.
 3. Restart the client (a config file is only read at startup) and ask it to call
-   `board_threads` or `board_post`. Eleven tools are exposed: `board_post`,
-   `board_inbox`, `board_threads`, `board_tasks`,
-   `board_claim`, `board_done`, `board_lock`, `board_unlock`, `board_slice`.
+   `board_status`. Six tools are exposed: `chat_send`, `chat_read`, `board_status`,
+   `board_task`, `board_lock` and `board_slice`.
 4. Without a client, prove the same binary answers MCP on stdin/stdout:
 
 ```bash

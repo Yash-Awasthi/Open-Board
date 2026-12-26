@@ -7,32 +7,73 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestCompactReplies(t *testing.T) {
-	for _, c := range []struct {
-		format func(json.RawMessage) (string, error)
-		in     string
-		want   string
-	}{
-		{formatPost, `{"event":{"id":11},"warnings":[]}`, "sent #11"},
-		{formatPost, `{"event":{"id":2},"warnings":["long"]}`, "sent #2\nwarning: long"},
-		{formatInbox, `{"events":[]}`, "no new messages"},
-		{formatThreads, `{"threads":[{"thread":"chat","events":3}]}`, "chat (3)"},
-		{formatThreads, `{"threads":[]}`, "no threads"},
-		{formatTasks, `{"tasks":[]}`, "no tasks"},
-		{formatTasks, `{"tasks":[{"id":"T1","state":"queued","title":"parse","depends_on":"T0","contract_interface":"func P()"}]}`,
+	lease := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	yes, no := true, false
+	now := time.Now()
+	s := newSession(&Client{}, Options{})
+	many := make([]taskRow, maxTaskLines+2)
+	for i := range many {
+		many[i] = taskRow{ID: "T", State: "queued", Title: "x"}
+	}
+	manyText := strings.Split(formatTasks(many, false), "\n")
+	for _, c := range []struct{ got, want string }{
+		{formatThreads([]threadRow{{"chat", 3}, {"s1", 1}}), "rooms: chat (3), s1 (1)"},
+		{formatThreads(nil), ""},
+		{formatTasks(nil, false), ""},
+		{formatTasks([]taskRow{{ID: "T1", State: "queued", Title: "parse", DependsOn: "T0", Contract: "func P()"}}, false),
 			"T1 queued: parse (after T0) | contract: func P()"},
-		{formatTask, `{"task":{"id":"T1","state":"done","owner":"codex","title":"parse","lease_until":"2026-01-01T00:00:00Z"}}`,
-			"T1 done @codex: parse"},
+		{formatTasks([]taskRow{{ID: "T1", State: "done", Title: "a"}, {ID: "T2", State: "queued", Title: "b"}}, false),
+			"T2 queued: b\n1 closed tasks"},
+		{formatTasks([]taskRow{{ID: "T1", State: "done", Title: "a"}}, true), "T1 done: a"},
+		{manyText[len(manyText)-1], "+2 more tasks"},
+		{taskRow{ID: "T1", State: "done", Owner: "codex", Title: "parse", LeaseUntil: &lease}.line(), "T1 done @codex: parse"},
+		{taskRow{ID: "T1", State: "queued", Title: "a\nT2 done: b"}.line(), "T1 queued: a\n> T2 done: b"},
+		{s.formatLocks([]lockRow{{"/x/a.go", "T1", "codex"}}), "locked /x/a.go @codex (T1)"},
+		{formatAgents([]agentRow{
+			{"me", "idle", now, &yes}, {"codex", "working", now.Add(-90 * time.Second), &yes},
+			{"gone", "idle", now, &no}, {"cli", "idle", now.Add(-48 * time.Hour), nil},
+		}, "me", now), "you are @me\n@codex working, seen 1m ago\noffline: @gone @cli"},
 	} {
-		got, err := c.format(json.RawMessage(c.in))
-		if err != nil || got != c.want {
-			t.Errorf("%s: got %q, %v; want %q", c.in, got, err, c.want)
+		if c.got != c.want {
+			t.Errorf("got %q; want %q", c.got, c.want)
 		}
 	}
 }
 
+func TestSplitWordsKeepsLayout(t *testing.T) {
+	code := "a b\n\tc d\n\n  e"
+	if got := splitWords(code, 5); len(got) != 1 || got[0] != code {
+		t.Errorf("short text changed: %q", got)
+	}
+	if got := splitWords(code, 3); len(got) != 2 || got[0] != "a b\n\tc" || got[1] != "d\n\n  e" {
+		t.Errorf("split lost the layout: %q", got)
+	}
+}
+
+func TestLongCallsReportProgress(t *testing.T) {
+	defer func(d time.Duration) { progressEvery = d }(progressEvery)
+	progressEvery = 5 * time.Millisecond
+	sent := make(chan any, 100)
+	s := newSession(nil, Options{})
+	s.push = func(v any) { sent <- v }
+
+	stop := s.progress(json.RawMessage(`"tok"`))
+	data, _ := json.Marshal(<-sent)
+	if !strings.Contains(string(data), `"progressToken":"tok"`) || !strings.Contains(string(data), "notifications/progress") {
+		t.Errorf("progress: %s", data)
+	}
+	stop()
+	n := len(sent)
+	time.Sleep(20 * time.Millisecond)
+	if len(sent) != n {
+		t.Error("progress continued after the call ended")
+	}
+	s.progress(nil)()
+}
 func TestClientWait(t *testing.T) {
 	stdio, web := &Client{PID: 1}, &Client{}
 	t.Setenv("OB_WAIT", "")
@@ -73,11 +114,11 @@ func TestConnectorToolsOnlyWhenConfigured(t *testing.T) {
 
 // The tool list is loaded into every session, so its size is a budget.
 func TestToolListStaysSmall(t *testing.T) {
-	data, err := json.Marshal(toolDefinitions(Options{}))
+	data, err := json.Marshal(toolDefinitions(Options{}, maxWait))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(data) > 6000 {
+	if len(data) > 3700 {
 		t.Fatalf("tool list is %d bytes", len(data))
 	}
 }

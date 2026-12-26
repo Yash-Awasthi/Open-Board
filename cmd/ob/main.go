@@ -102,6 +102,8 @@ func run(argv []string) int {
 		return cmdSync(g, rest)
 	case "mcp":
 		return cmdMCP(g, rest)
+	case "hook":
+		return cmdHook(g)
 	case "install":
 		return cmdInstall(g, rest)
 	case "discover":
@@ -143,7 +145,7 @@ usage:
   ob inbox --agent <agent> --thread <thread> [--peek] [--wait 30s]
   ob slice <path> <symbol-or-lines>
   ob sync [channel] [--dir .board] [--dry-run]
-  ob install [--client <id>]... [--all] [--list] [--dry-run] [--remove]
+  ob install [--client <id>]... [--all] [--list] [--dry-run] [--remove] [--hooks]
   ob mcp
   ob discover [--manifests <dir>]
   ob launch [--dir .board] <agent-id> [args...]
@@ -1247,7 +1249,7 @@ func cmdMCP(g global, args []string) int {
 	if *as != "" {
 		client.Agent = mcp.SanitizeName(*as)
 	}
-	client.PID = os.Getpid()
+	client.PID, client.HostPID = os.Getpid(), os.Getppid()
 	autostart(g)
 	opts := mcp.Options{ReadOnly: *readOnly}
 	if *approve {
@@ -1283,6 +1285,7 @@ func cmdInstall(g global, args []string) int {
 	remove := fs.Bool("remove", false, "remove the entry instead of writing it")
 	name := fs.String("name", "open-board", "server name used in every config")
 	command := fs.String("command", "", "bridge executable (default: this binary)")
+	hooks := fs.Bool("hooks", false, "also add Claude Code hooks: wake an idle session on mail, stop edits to locked files")
 	pos, ok := parse(fs, args)
 	if !ok {
 		return 2
@@ -1343,6 +1346,11 @@ func cmdInstall(g global, args []string) int {
 	results := make([]install.Result, 0, len(targets))
 	for _, c := range targets {
 		results = append(results, install.Apply(c, env, entry, server, *remove, *dry, force))
+		// Removing the server must not leave hooks behind that call it.
+		if c.ID == install.HookClient && (*hooks || *remove) {
+			hookArgs := []string{"--server", g.server, "--channel", g.channel}
+			results = append(results, install.ApplyHooks(env, cmdPath, hookArgs, *remove, *dry))
+		}
 	}
 
 	if g.json {
@@ -1381,7 +1389,7 @@ func cmdInstall(g global, args []string) int {
 	}
 	if changed > 0 && !*remove {
 		fmt.Printf("\nnext: restart the clients above; the broker starts on demand at %s\n", g.server)
-		fmt.Println("      then ask any of them: use chat_who")
+		fmt.Println("      then ask any of them: use board_status")
 	}
 	for _, r := range results {
 		if r.Failed() {

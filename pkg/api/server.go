@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,6 +52,8 @@ type Server struct {
 
 	postMu sync.Mutex
 	postCh chan struct{} // closed and replaced on every post; wakes inbox long-polls
+
+	notices notices
 }
 
 // postSignal returns a channel that closes on the next post.
@@ -135,6 +138,7 @@ func (s *Server) Handler(ui http.Handler) http.Handler {
 	mux.HandleFunc("/api/search", s.handleSearch)
 	mux.HandleFunc("/api/post", s.handlePost)
 	mux.HandleFunc("/api/inbox", s.handleInbox)
+	mux.HandleFunc("/api/unread", s.handleUnread)
 	mux.HandleFunc("/api/ack", s.handleAck)
 	mux.HandleFunc("/api/tasks", s.handleTasks)
 	mux.HandleFunc("/api/tasks/get", s.handleTaskGet)
@@ -846,6 +850,9 @@ func (s *Server) handleInbox(w http.ResponseWriter, r *http.Request) {
 	if events == nil {
 		events = []db.Event{}
 	}
+	if r.Context().Err() != nil {
+		return // nobody is there to read it, so it stays unread
+	}
 	if !peek && next > cursor {
 		if err := d.SetCursor(agent, thread, next); err != nil {
 			writeBoardErr(w, err)
@@ -1006,15 +1013,23 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request) {
 		TaskID  string `json:"task_id"`
 		Agent   string `json:"agent"`
 		Lease   int    `json:"lease"`
+		Next    bool   `json:"next"`
+		Thread  string `json:"thread"`
 	}
 	if !decodeBody(w, r, &req) {
 		return
 	}
-	if req.TaskID == "" || req.Agent == "" {
-		writeErr(w, http.StatusBadRequest, "task_id and agent are required")
+	if (req.TaskID == "" && !req.Next) || req.Agent == "" {
+		writeErr(w, http.StatusBadRequest, "agent and task_id (or next) are required")
 		return
 	}
-	t, err := d.ClaimTask(req.TaskID, req.Agent, tasks.NormalizeLease(req.Lease))
+	var t *db.Task
+	var err error
+	if req.TaskID != "" {
+		t, err = d.ClaimTask(req.TaskID, req.Agent, tasks.NormalizeLease(req.Lease))
+	} else {
+		t, err = claimNext(d, req.Thread, req.Agent, tasks.NormalizeLease(req.Lease))
+	}
 	if err != nil {
 		writeBoardErr(w, err)
 		return
@@ -1132,6 +1147,7 @@ func (s *Server) handleDone(w http.ResponseWriter, r *http.Request) {
 	_ = d.SetAgentState(req.Agent, "idle")
 
 	s.Broadcast(envelope{Channel: channel, Type: "message.posted", Event: event})
+	s.notifyPost()
 	s.Broadcast(envelope{Channel: channel, Type: "task.updated", Task: t})
 	if released > 0 {
 		s.Broadcast(envelope{Channel: channel, Type: "system", Message: fmt.Sprintf("released %d lock(s) held by %s", released, req.TaskID)})
@@ -1152,6 +1168,14 @@ func (s *Server) handleLocks(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			writeBoardErr(w, err)
 			return
+		}
+		if path := r.URL.Query().Get("path"); path != "" {
+			_, key, err := locks.CanonicalPath(path)
+			if err != nil {
+				writeBoardErr(w, err)
+				return
+			}
+			list = slices.DeleteFunc(list, func(l db.FileLock) bool { return l.Key != key })
 		}
 		if list == nil {
 			list = []db.FileLock{}
@@ -1311,6 +1335,9 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 			Name string `json:"name"`
 			Caps string `json:"caps"`
 			PID  int    `json:"pid"`
+
+			Session string `json:"session"`
+			HostPID int    `json:"host_pid"`
 		}
 		if !decodeBody(w, r, &req) {
 			return
@@ -1323,6 +1350,10 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 			req.Caps = "fs:read,fs:write,cmd:run"
 		}
 		if err := d.UpsertAgent(req.Name, req.Caps, req.PID, "idle"); err != nil {
+			writeBoardErr(w, err)
+			return
+		}
+		if err := d.BindAgent(req.Name, req.Session, req.HostPID); err != nil {
 			writeBoardErr(w, err)
 			return
 		}

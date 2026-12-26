@@ -123,7 +123,7 @@ func TestMCPStdioConformance(t *testing.T) {
 	for _, raw := range tools {
 		names[raw.(map[string]any)["name"].(string)] = true
 	}
-	for _, want := range []string{"board_inbox", "board_post", "board_slice"} {
+	for _, want := range []string{"chat_read", "chat_send", "board_slice"} {
 		if !names[want] {
 			t.Fatalf("tools/list is missing %s: %v", want, names)
 		}
@@ -144,25 +144,25 @@ func TestMCPStdioConformance(t *testing.T) {
 
 	// Warm the HTTP path and the file cache so the measured calls exclude
 	// first-connection and first-read setup.
-	if text, isErr, _ := callTool("chat_who", map[string]any{}); isErr {
-		t.Fatalf("warm-up chat_who failed: %s", text)
+	if text, isErr, _ := callTool("board_status", map[string]any{}); isErr {
+		t.Fatalf("warm-up board_status failed: %s", text)
 	}
 	if text, isErr, _ := callTool("board_slice", map[string]any{"path": sample, "target": "func Open"}); isErr {
 		t.Fatalf("warm-up board_slice failed: %s", text)
 	}
 
-	posted, isErr, postLatency := callTool("board_post", map[string]any{
-		"thread": "sprint-5", "message": "@claude bridge hello", "actor": "claude-desktop",
+	posted, isErr, postLatency := callTool("chat_send", map[string]any{
+		"room": "sprint-5", "message": "bridge hello", "to": "claude",
 	})
 	if isErr || !strings.HasPrefix(posted, "sent #") {
-		t.Fatalf("board_post failed: %s", posted)
+		t.Fatalf("chat_send failed: %s", posted)
 	}
 
-	inbox, isErr, inboxLatency := callTool("board_inbox", map[string]any{
-		"agent": "claude", "thread": "sprint-5",
+	inbox, isErr, inboxLatency := callTool("chat_read", map[string]any{
+		"room": "sprint-5", "limit": 5,
 	})
 	if isErr || !strings.Contains(inbox, "bridge hello") {
-		t.Fatalf("board_inbox did not return the mention: %s", inbox)
+		t.Fatalf("chat_read did not return the message: %s", inbox)
 	}
 
 	code, isErr, sliceLatency := callTool("board_slice", map[string]any{
@@ -174,7 +174,7 @@ func TestMCPStdioConformance(t *testing.T) {
 
 	if !raceEnabled {
 		for name, latency := range map[string]time.Duration{
-			"board_post": postLatency, "board_inbox": inboxLatency, "board_slice": sliceLatency,
+			"chat_send": postLatency, "chat_read": inboxLatency, "board_slice": sliceLatency,
 		} {
 			// Typical is under 2ms; the headroom keeps a busy runner from failing it.
 			if latency >= 10*time.Millisecond {

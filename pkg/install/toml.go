@@ -24,6 +24,9 @@ func tomlSection(key string, en Entry) string {
 		}
 		fmt.Fprintf(&b, "env = { %s }\n", strings.Join(pairs, ", "))
 	}
+	if en.ToolTimeout > 0 {
+		fmt.Fprintf(&b, "tool_timeout_sec = %d\n", en.ToolTimeout)
+	}
 	return b.String()
 }
 

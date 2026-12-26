@@ -1,8 +1,8 @@
 package mcp
 
 import (
-	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -10,8 +10,23 @@ import (
 // Tool replies are read by a model and paid for by the token, so they are one
 // line per item rather than the broker's JSON.
 
+const (
+	maxTaskLines  = 30
+	maxOffline    = 10
+	maxThreads    = 20
+	recentlyAlive = 24 * time.Hour
+)
+
+type agentRow struct {
+	Name     string    `json:"name"`
+	State    string    `json:"state"`
+	LastSeen time.Time `json:"last_seen"`
+	Alive    *bool     `json:"alive,omitempty"`
+}
+
 type taskRow struct {
 	ID         string     `json:"id"`
+	Thread     string     `json:"thread"`
 	Title      string     `json:"title"`
 	Contract   string     `json:"contract_interface"`
 	DependsOn  string     `json:"depends_on"`
@@ -20,96 +35,122 @@ type taskRow struct {
 	LeaseUntil *time.Time `json:"lease_until"`
 }
 
+type lockRow struct {
+	Path  string `json:"file_path"`
+	Task  string `json:"owner_task"`
+	Agent string `json:"owner_agent"`
+}
+
+type threadRow struct {
+	Thread string `json:"thread"`
+	Events int64  `json:"events"`
+}
+
 func (t taskRow) line() string {
+	open := t.State != "done" && t.State != "failed"
 	s := t.ID + " " + t.State
 	if t.Owner != "" {
 		s += " @" + t.Owner
 	}
-	if t.LeaseUntil != nil && t.State != "done" && t.State != "failed" {
-		s += " until " + t.LeaseUntil.Local().Format("15:04:05")
+	if t.LeaseUntil != nil && open {
+		s += " until " + t.LeaseUntil.Local().Format("15:04")
 	}
-	s += ": " + t.Title
+	s += ": " + quoteLines.Replace(t.Title)
 	if t.DependsOn != "" {
 		s += " (after " + t.DependsOn + ")"
 	}
-	if t.Contract != "" {
-		s += " | contract: " + t.Contract
+	if t.Contract != "" && open {
+		s += " | contract: " + quoteLines.Replace(t.Contract)
 	}
 	return s
 }
 
-func formatPost(raw json.RawMessage) (string, error) {
-	var out struct {
-		Event    event             `json:"event"`
-		Warnings []json.RawMessage `json:"warnings"`
+// formatAgents gives reachable agents a line each and the rest only a name:
+// a board keeps every name it ever saw.
+func formatAgents(agents []agentRow, me string, now time.Time) string {
+	lines := []string{"you are @" + me}
+	var offline []string
+	for _, a := range agents {
+		if a.Name == me {
+			continue
+		}
+		idle := now.Sub(a.LastSeen)
+		if a.Alive != nil && !*a.Alive || a.Alive == nil && idle > recentlyAlive {
+			offline = append(offline, "@"+a.Name)
+			continue
+		}
+		lines = append(lines, fmt.Sprintf("@%s %s, seen %s ago", a.Name, a.State, shortAge(idle)))
 	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", err
+	if n := len(offline); n > 0 {
+		if n > maxOffline {
+			offline = append(offline[:maxOffline], fmt.Sprintf("+%d more", n-maxOffline))
+		}
+		lines = append(lines, "offline: "+strings.Join(offline, " "))
 	}
-	s := fmt.Sprintf("sent #%d", out.Event.ID)
-	for _, w := range out.Warnings {
-		s += "\nwarning: " + strings.Trim(string(w), `"`)
-	}
-	return s, nil
+	return strings.Join(lines, "\n")
 }
 
-func formatInbox(raw json.RawMessage) (string, error) {
-	var out struct {
-		Events []event `json:"events"`
+func shortAge(d time.Duration) string {
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds", max(0, int(d.Seconds())))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
 	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", err
-	}
-	if len(out.Events) == 0 {
-		return "no new messages", nil
-	}
-	return formatEvents(out.Events), nil
+	return fmt.Sprintf("%dh", int(d.Hours()))
 }
 
-func formatThreads(raw json.RawMessage) (string, error) {
-	var out struct {
-		Threads []struct {
-			Thread string `json:"thread"`
-			Events int64  `json:"events"`
-		} `json:"threads"`
+// formatTasks lists open tasks, or every task it is given when all is set.
+func formatTasks(tasks []taskRow, all bool) string {
+	var lines []string
+	closed, cut := 0, 0
+	for _, t := range tasks {
+		switch {
+		case !all && (t.State == "done" || t.State == "failed"):
+			closed++
+		case len(lines) == maxTaskLines:
+			cut++
+		default:
+			lines = append(lines, t.line())
+		}
 	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", err
+	if cut > 0 {
+		lines = append(lines, fmt.Sprintf("+%d more tasks", cut))
 	}
-	if len(out.Threads) == 0 {
-		return "no threads", nil
+	if closed > 0 {
+		lines = append(lines, fmt.Sprintf("%d closed tasks", closed))
 	}
-	lines := make([]string, len(out.Threads))
-	for i, t := range out.Threads {
-		lines[i] = fmt.Sprintf("%s (%d)", t.Thread, t.Events)
-	}
-	return strings.Join(lines, "\n"), nil
+	return strings.Join(lines, "\n")
 }
 
-func formatTasks(raw json.RawMessage) (string, error) {
-	var out struct {
-		Tasks []taskRow `json:"tasks"`
+// formatLocks shortens paths under the client's own folder.
+func (s *session) formatLocks(locks []lockRow) string {
+	lines := make([]string, len(locks))
+	here := s.absPath(".")
+	for i, l := range locks {
+		path := l.Path
+		if rel, err := filepath.Rel(here, path); s.c.PID > 0 && err == nil && filepath.IsLocal(rel) {
+			path = rel
+		}
+		lines[i] = "locked " + path + " @" + l.Agent
+		if l.Task != "" {
+			lines[i] += " (" + l.Task + ")"
+		}
 	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", err
-	}
-	if len(out.Tasks) == 0 {
-		return "no tasks", nil
-	}
-	lines := make([]string, len(out.Tasks))
-	for i, t := range out.Tasks {
-		lines[i] = t.line()
-	}
-	return strings.Join(lines, "\n"), nil
+	return strings.Join(lines, "\n")
 }
 
-// formatTask renders the task returned by claim and done.
-func formatTask(raw json.RawMessage) (string, error) {
-	var out struct {
-		Task taskRow `json:"task"`
+func formatThreads(threads []threadRow) string {
+	if len(threads) == 0 {
+		return ""
 	}
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return "", err
+	var names []string
+	for i, t := range threads {
+		if i == maxThreads {
+			names = append(names, fmt.Sprintf("+%d more", len(threads)-maxThreads))
+			break
+		}
+		names = append(names, fmt.Sprintf("%s (%d)", t.Thread, t.Events))
 	}
-	return out.Task.line(), nil
+	return "rooms: " + strings.Join(names, ", ")
 }

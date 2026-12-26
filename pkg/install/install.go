@@ -1,6 +1,7 @@
 package install
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +17,8 @@ type Entry struct {
 	Command string
 	Args    []string
 	Env     map[string]string
+	// ToolTimeout, in seconds, is written where the format has a setting for it.
+	ToolTimeout int
 }
 
 // Result is one client's outcome.
@@ -106,14 +109,21 @@ func Apply(c Client, e Env, entry Entry, name string, remove, dryRun, force bool
 // withIdentity gives each client its own board name (OB_AGENT) so agents in
 // different apps can address each other. An explicit OB_AGENT is kept.
 func withIdentity(en Entry, c Client) Entry {
-	if _, ok := en.Env["OB_AGENT"]; ok {
-		return en
-	}
-	env := make(map[string]string, len(en.Env)+1)
+	env := make(map[string]string, len(en.Env)+2)
 	for k, v := range en.Env {
 		env[k] = v
 	}
-	env["OB_AGENT"] = c.AgentName()
+	if _, ok := env["OB_AGENT"]; !ok {
+		env["OB_AGENT"] = c.AgentName()
+	}
+	if c.ID == "codex" {
+		// Codex cuts tool calls off early unless told otherwise. OB_WAIT stays
+		// under its limit so a long wait returns before that.
+		en.ToolTimeout = 300
+		if _, ok := env["OB_WAIT"]; !ok {
+			env["OB_WAIT"] = "290"
+		}
+	}
 	en.Env = env
 	return en
 }
@@ -307,11 +317,12 @@ func hasEntry(f Format, raw, key string) bool {
 }
 
 func marshal(v any) ([]byte, error) {
-	data, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return append(data, '\n'), nil
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false) // the user's own "a && b" must stay readable
+	enc.SetIndent("", "  ")
+	err := enc.Encode(v)
+	return b.Bytes(), err
 }
 
 func readFile(path string) (string, bool, error) {

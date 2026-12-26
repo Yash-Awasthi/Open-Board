@@ -93,15 +93,15 @@ func TestTwoAgentsChat(t *testing.T) {
 	alpha := startAgent(t, broker.URL, "alpha")
 	beta := startAgent(t, broker.URL, "beta")
 
-	who := toolText(t, alpha.rpc("tools/call", map[string]any{"name": "chat_who", "arguments": map[string]any{}}))
+	who := toolText(t, alpha.rpc("tools/call", map[string]any{"name": "board_status", "arguments": map[string]any{}}))
 	if !strings.Contains(who, "you are @alpha") || !strings.Contains(who, "@beta") {
-		t.Fatalf("chat_who should list both agents: %s", who)
+		t.Fatalf("board_status should list both agents: %s", who)
 	}
 
-	// beta listens; alpha asks; beta answers; alpha's chat_ask returns the reply.
-	beta.send("tools/call", map[string]any{"name": "chat_wait", "arguments": map[string]any{"timeout": 10}})
-	alpha.send("tools/call", map[string]any{"name": "chat_ask", "arguments": map[string]any{
-		"to": "beta", "message": "Note: what is 2+2?", "timeout": 10,
+	// beta listens; alpha asks; beta answers; alpha's send returns the reply.
+	beta.send("tools/call", map[string]any{"name": "chat_read", "arguments": map[string]any{"wait": 10}})
+	alpha.send("tools/call", map[string]any{"name": "chat_send", "arguments": map[string]any{
+		"to": "beta", "message": "Note: what is 2+2?", "wait": 10,
 	}})
 	got := toolText(t, beta.read())
 	if !strings.Contains(got, "@alpha] @beta Note: what is 2+2?") {
@@ -115,14 +115,14 @@ func TestTwoAgentsChat(t *testing.T) {
 		t.Fatalf("alpha should get beta's reply: %s", answer)
 	}
 
-	history := toolText(t, alpha.rpc("tools/call", map[string]any{"name": "chat_history", "arguments": map[string]any{}}))
+	history := toolText(t, alpha.rpc("tools/call", map[string]any{"name": "chat_read", "arguments": map[string]any{"limit": 30}}))
 	if strings.Index(history, "2+2") > strings.Index(history, "reply: 4") {
 		t.Fatalf("history should be oldest first: %s", history)
 	}
 
 	// Own messages never wake the sender.
 	start := time.Now()
-	empty := toolText(t, alpha.rpc("tools/call", map[string]any{"name": "chat_wait", "arguments": map[string]any{"timeout": 1}}))
+	empty := toolText(t, alpha.rpc("tools/call", map[string]any{"name": "chat_read", "arguments": map[string]any{"wait": 1}}))
 	if !strings.Contains(empty, "no new messages") || time.Since(start) < 900*time.Millisecond {
 		t.Fatalf("an idle wait should time out empty: %s", empty)
 	}
@@ -143,7 +143,7 @@ func TestChatSendSplitsLongMessages(t *testing.T) {
 func TestCancelledWaitReturnsPromptly(t *testing.T) {
 	broker := realBroker(t)
 	a := startAgent(t, broker.URL, "alpha")
-	id := a.send("tools/call", map[string]any{"name": "chat_wait", "arguments": map[string]any{"timeout": 60}})
+	id := a.send("tools/call", map[string]any{"name": "chat_read", "arguments": map[string]any{"wait": 60}})
 	time.Sleep(100 * time.Millisecond)
 	data, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": map[string]any{"requestId": id}})
 	a.in.Write(append(data, '\n'))
@@ -194,7 +194,7 @@ func TestStreamableHTTP(t *testing.T) {
 	if r, _ := postMCP(t, url, sid, `{"jsonrpc":"2.0","method":"notifications/initialized"}`, nil); r.StatusCode != 202 {
 		t.Fatalf("notification should be 202, got %d", r.StatusCode)
 	}
-	_, out = postMCP(t, url, sid, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"chat_who","arguments":{}}}`, nil)
+	_, out = postMCP(t, url, sid, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"board_status","arguments":{}}}`, nil)
 	if !strings.Contains(toolText(t, out), "you are @web-ai") {
 		t.Fatalf("identity from ?agent= was not used: %v", out)
 	}

@@ -91,17 +91,26 @@ func locate(lines []string, target string) (int, int, error) {
 		return start, end, nil
 	}
 
+	// Best match first: a declaration of exactly this name, then one that
+	// contains it, then any line that does.
 	needle := strings.ToLower(target)
-	best := -1
+	best, rank := -1, 0
 	for i, line := range lines {
-		if !strings.Contains(strings.ToLower(line), needle) {
+		r := 0
+		switch lower := strings.ToLower(line); {
+		case !strings.Contains(lower, needle):
 			continue
+		case looksLikeDeclaration(line, needle) && hasWord(lower, needle):
+			r = 3
+		case looksLikeDeclaration(line, needle):
+			r = 2
+		default:
+			r = 1
 		}
-		if best == -1 {
-			best = i
+		if r > rank {
+			best, rank = i, r
 		}
-		if looksLikeDeclaration(line, needle) {
-			best = i
+		if rank == 3 {
 			break
 		}
 	}
@@ -137,6 +146,24 @@ func parseRange(target string) (int, int, bool) {
 		return 0, 0, false
 	}
 	return start, end, true
+}
+
+// hasWord reports whether word stands alone somewhere in s.
+func hasWord(s, word string) bool {
+	part := func(b byte) bool {
+		return b == '_' || b >= '0' && b <= '9' || b >= 'a' && b <= 'z' || b >= 0x80
+	}
+	for from := 0; ; {
+		i := strings.Index(s[from:], word)
+		if i < 0 {
+			return false
+		}
+		start, end := from+i, from+i+len(word)
+		if (start == 0 || !part(s[start-1])) && (end == len(s) || !part(s[end])) {
+			return true
+		}
+		from = start + 1
+	}
 }
 
 func looksLikeDeclaration(line, needle string) bool {

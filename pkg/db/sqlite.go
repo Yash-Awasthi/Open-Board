@@ -78,6 +78,10 @@ type Agent struct {
 	PID          int       `json:"pid"`
 	State        string    `json:"state"`
 	LastSeen     time.Time `json:"last_seen"`
+	// Session and HostPID tie the name to one client session, so a resumed
+	// session keeps its name and a hook can tell who it runs for.
+	Session string `json:"session,omitempty"`
+	HostPID int    `json:"host_pid,omitempty"`
 }
 
 // ThreadSummary is one row of the channel's thread list.
@@ -168,13 +172,13 @@ func (d *DB) migrate() error {
 		if err := d.migrateLegacy(); err != nil {
 			return err
 		}
-		_, err := d.conn.Exec(`PRAGMA user_version = 2`)
+		_, err := d.conn.Exec(`PRAGMA user_version = 3`)
 		return err
 	}
 
 	// A database already at the current version needs no DDL: reopening a
 	// board must not replay every CREATE TABLE on each broker start.
-	if version >= 2 && d.tableExists("events") {
+	if version >= 3 && d.tableExists("events") {
 		return nil
 	}
 
@@ -185,10 +189,17 @@ func (d *DB) migrate() error {
 		return err
 	}
 	defer tx.Rollback()
+	if version == 2 && d.tableExists("agents") {
+		if _, err := tx.Exec(`
+			ALTER TABLE agents ADD COLUMN session TEXT NOT NULL DEFAULT '';
+			ALTER TABLE agents ADD COLUMN host_pid INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(schemaV2 + indexV2); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`PRAGMA user_version = 2`); err != nil {
+	if _, err := tx.Exec(`PRAGMA user_version = 3`); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -1035,9 +1046,15 @@ func (d *DB) GetAgent(name string) (*Agent, error) {
 	return &a, nil
 }
 
+// BindAgent records which client session a registered name belongs to.
+func (d *DB) BindAgent(name, session string, hostPID int) error {
+	_, err := d.conn.Exec(`UPDATE agents SET session = ?, host_pid = ? WHERE name = ?`, session, hostPID, name)
+	return err
+}
+
 // ListAgents lists registered agents by name.
 func (d *DB) ListAgents() ([]Agent, error) {
-	rows, err := d.conn.Query(`SELECT name, capabilities, COALESCE(pid, 0), COALESCE(state, 'idle'), last_seen FROM agents ORDER BY name ASC`)
+	rows, err := d.conn.Query(`SELECT name, capabilities, COALESCE(pid, 0), COALESCE(state, 'idle'), last_seen, session, host_pid FROM agents ORDER BY name ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -1049,7 +1066,7 @@ func (d *DB) ListAgents() ([]Agent, error) {
 			a        Agent
 			lastSeen int64
 		)
-		if err := rows.Scan(&a.Name, &a.Capabilities, &a.PID, &a.State, &lastSeen); err != nil {
+		if err := rows.Scan(&a.Name, &a.Capabilities, &a.PID, &a.State, &lastSeen, &a.Session, &a.HostPID); err != nil {
 			return nil, err
 		}
 		a.LastSeen = msToTime(lastSeen)
@@ -1090,6 +1107,42 @@ func (d *DB) UnreadMentions(agent, thread string) (int, error) {
 		WHERE thread = ? AND id > ? AND (mentions LIKE ? OR mentions LIKE ?)
 	`, thread, cursor, "%,@"+strings.ToLower(strings.TrimPrefix(agent, "@"))+",%", "%,@all,%").Scan(&n)
 	return n, err
+}
+
+// ThreadUnread is one thread's unread mail for one agent.
+type ThreadUnread struct {
+	Thread string `json:"thread"`
+	Unread int    `json:"unread"`
+	LastID int64  `json:"last_id"`
+}
+
+// HomeThread is the room everyone is in without having read it first.
+const HomeThread = "chat"
+
+// Unread counts what others sent agent, per thread, newest first. @all counts
+// only in HomeThread and threads the agent has read, so old broadcasts
+// elsewhere do not greet every newcomer; direct drops @all entirely.
+func (d *DB) Unread(agent string, direct bool) ([]ThreadUnread, error) {
+	rows, err := d.conn.Query(`
+		SELECT e.thread, COUNT(*), MAX(e.id) FROM events e INDEXED BY idx_events_mentions
+		LEFT JOIN agent_cursors c ON c.agent_name = ? AND c.thread = e.thread
+		WHERE e.mentions <> '' AND e.id > COALESCE(c.cursor_index, 0) AND lower(e.actor_id) <> lower(?)
+		  AND (e.mentions LIKE ? OR (? AND e.mentions LIKE '%,@all,%' AND (c.agent_name IS NOT NULL OR e.thread = ?)))
+		GROUP BY e.thread ORDER BY MAX(e.id) DESC
+	`, agent, agent, "%,@"+strings.ToLower(strings.TrimPrefix(agent, "@"))+",%", !direct, HomeThread)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ThreadUnread{}
+	for rows.Next() {
+		var t ThreadUnread
+		if err := rows.Scan(&t.Thread, &t.Unread, &t.LastID); err != nil {
+			return nil, err
+		}
+		out = append(out, t)
+	}
+	return out, rows.Err()
 }
 
 func quoteIdent(s string) string {
@@ -1144,13 +1197,16 @@ CREATE TABLE IF NOT EXISTS agents (
 	capabilities TEXT NOT NULL DEFAULT '',
 	pid INTEGER,
 	state TEXT DEFAULT 'idle',
-	last_seen INTEGER NOT NULL
+	last_seen INTEGER NOT NULL,
+	session TEXT NOT NULL DEFAULT '',
+	host_pid INTEGER NOT NULL DEFAULT 0
 );
 `
 
 const indexV2 = `
 CREATE INDEX IF NOT EXISTS idx_events_thread_id ON events(thread, id);
 CREATE INDEX IF NOT EXISTS idx_events_created ON events(created_at);
+CREATE INDEX IF NOT EXISTS idx_events_mentions ON events(id, thread, actor_id, mentions) WHERE mentions <> '';
 CREATE INDEX IF NOT EXISTS idx_tasks_thread_state ON tasks(thread, state);
 CREATE INDEX IF NOT EXISTS idx_locks_agent ON file_locks(owner_agent);
 `

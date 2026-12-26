@@ -34,7 +34,9 @@ func newCountingBroker(t *testing.T) *countingBroker {
 			w.WriteHeader(http.StatusCreated)
 			w.Write([]byte(`{"event":{"id":1,"content":"done"}}`))
 		case r.URL.Path == "/api/tasks":
-			w.Write([]byte(`{"tasks":[]}`))
+			w.Write([]byte(`{"tasks":[{"id":"T1","state":"queued","title":"parse"}]}`))
+		case r.URL.Path != "/api/unread":
+			w.Write([]byte(`{}`))
 		default:
 			http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
 		}
@@ -52,7 +54,7 @@ func serveWith(t *testing.T, broker string, opts mcp.Options, arguments ...map[s
 			"jsonrpc": "2.0",
 			"id":      i + 1,
 			"method":  "tools/call",
-			"params":  map[string]any{"name": "board_post", "arguments": args},
+			"params":  map[string]any{"name": "chat_send", "arguments": args},
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -96,7 +98,7 @@ func TestAWriteIsNotPerformedUntilItIsApproved(t *testing.T) {
 	opts := mcp.Options{Approval: mcp.NewApproval(time.Minute)}
 
 	challenge := serveWith(t, broker.server.URL, opts, map[string]any{
-		"thread": "sprint-6", "message": "done: T1", "actor": "claude",
+		"room": "sprint-6", "message": "done: T1",
 	})
 	if len(challenge) != 1 {
 		t.Fatalf("want one response, got %d", len(challenge))
@@ -115,7 +117,7 @@ func TestAWriteIsNotPerformedUntilItIsApproved(t *testing.T) {
 	if err := json.Unmarshal([]byte(challenge[0]), &asked); err != nil {
 		t.Fatalf("the challenge is not JSON (%v): %s", err, challenge[0])
 	}
-	if !asked.ApprovalRequired || asked.Tool != "board_post" || asked.Confirm == "" {
+	if !asked.ApprovalRequired || asked.Tool != "chat_send" || asked.Confirm == "" {
 		t.Fatalf("unexpected challenge: %s", challenge[0])
 	}
 	// The person approving it sees what will happen, not just a token.
@@ -127,7 +129,7 @@ func TestAWriteIsNotPerformedUntilItIsApproved(t *testing.T) {
 	}
 
 	approved := serveWith(t, broker.server.URL, opts, map[string]any{
-		"thread": "sprint-6", "message": "done: T1", "actor": "claude", "confirm": asked.Confirm,
+		"room": "sprint-6", "message": "done: T1", "confirm": asked.Confirm,
 	})
 	if broker.posts.Load() != 1 {
 		t.Fatalf("the approved call reached the broker %d times", broker.posts.Load())
@@ -141,7 +143,7 @@ func TestAnApprovalTokenIsSingleUseAndBoundToItsArguments(t *testing.T) {
 	broker := newCountingBroker(t)
 	opts := mcp.Options{Approval: mcp.NewApproval(time.Minute)}
 
-	first := serveWith(t, broker.server.URL, opts, map[string]any{"thread": "s", "message": "one"})
+	first := serveWith(t, broker.server.URL, opts, map[string]any{"room": "s", "message": "one"})
 	var asked struct {
 		Confirm string `json:"confirm"`
 	}
@@ -151,7 +153,7 @@ func TestAnApprovalTokenIsSingleUseAndBoundToItsArguments(t *testing.T) {
 
 	// Same token, different message: the token was issued for the first arguments only.
 	swapped := serveWith(t, broker.server.URL, opts,
-		map[string]any{"thread": "s", "message": "two", "confirm": asked.Confirm})
+		map[string]any{"room": "s", "message": "two", "confirm": asked.Confirm})
 	if broker.posts.Load() != 0 {
 		t.Fatalf("a token for one message authorised another (%d posts)", broker.posts.Load())
 	}
@@ -161,13 +163,13 @@ func TestAnApprovalTokenIsSingleUseAndBoundToItsArguments(t *testing.T) {
 
 	// Correct use succeeds once...
 	serveWith(t, broker.server.URL, opts,
-		map[string]any{"thread": "s", "message": "one", "confirm": asked.Confirm})
+		map[string]any{"room": "s", "message": "one", "confirm": asked.Confirm})
 	if broker.posts.Load() != 1 {
 		t.Fatalf("want 1 post, got %d", broker.posts.Load())
 	}
 	// ...and the same token cannot be replayed.
 	again := serveWith(t, broker.server.URL, opts,
-		map[string]any{"thread": "s", "message": "one", "confirm": asked.Confirm})
+		map[string]any{"room": "s", "message": "one", "confirm": asked.Confirm})
 	if broker.posts.Load() != 1 {
 		t.Fatalf("a token was replayed: %d posts", broker.posts.Load())
 	}
@@ -181,13 +183,13 @@ func TestAnExpiredTokenIsRefused(t *testing.T) {
 	approval := mcp.NewApproval(time.Nanosecond)
 	opts := mcp.Options{Approval: approval}
 
-	token := approval.Issue("board_post", json.RawMessage(`{"thread":"s","message":"late"}`))
+	token := approval.Issue("chat_send", json.RawMessage(`{"room":"s","message":"late"}`))
 	time.Sleep(2 * time.Millisecond)
-	if broke := approval.Consume("board_post", json.RawMessage(`{"thread":"s","message":"late"}`), token); broke {
+	if broke := approval.Consume("chat_send", json.RawMessage(`{"room":"s","message":"late"}`), token); broke {
 		t.Fatal("an expired token was accepted")
 	}
 	text := serveWith(t, broker.server.URL, opts,
-		map[string]any{"thread": "s", "message": "late", "confirm": token})
+		map[string]any{"room": "s", "message": "late", "confirm": token})
 	if broker.posts.Load() != 0 {
 		t.Fatalf("an expired token authorised a write: %d posts", broker.posts.Load())
 	}
@@ -201,7 +203,7 @@ func TestReadsNeverNeedApproval(t *testing.T) {
 	opts := mcp.Options{Approval: mcp.NewApproval(time.Minute)}
 
 	var out bytes.Buffer
-	line := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_tasks","arguments":{}}}`
+	line := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_status","arguments":{}}}`
 	if err := mcp.ServeWith(context.Background(), strings.NewReader(line+"\n"), &out,
 		mcp.NewClient(broker.server.URL, "default"), opts); err != nil {
 		t.Fatal(err)
@@ -209,7 +211,7 @@ func TestReadsNeverNeedApproval(t *testing.T) {
 	if strings.Contains(out.String(), "approval_required") {
 		t.Fatalf("a read was challenged: %s", out.String())
 	}
-	if !strings.Contains(out.String(), "tasks") {
+	if !strings.Contains(out.String(), "T1 queued") {
 		t.Fatalf("a read did not reach the broker: %s", out.String())
 	}
 }
@@ -218,7 +220,7 @@ func TestAReadOnlyBridgeRefusesWritesBeforeAsking(t *testing.T) {
 	broker := newCountingBroker(t)
 	opts := mcp.Options{Approval: mcp.NewApproval(time.Minute), ReadOnly: true}
 
-	text := serveWith(t, broker.server.URL, opts, map[string]any{"thread": "s", "message": "hi"})
+	text := serveWith(t, broker.server.URL, opts, map[string]any{"room": "s", "message": "hi"})
 	if broker.posts.Load() != 0 {
 		t.Fatalf("a read-only bridge posted")
 	}
@@ -252,7 +254,7 @@ func TestTheSchemaTellsAClientWhichToolsWrite(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &response); err != nil {
 		t.Fatal(err)
 	}
-	if len(response.Result.Tools) < 9 {
+	if len(response.Result.Tools) != 8 {
 		t.Fatalf("only %d tools listed", len(response.Result.Tools))
 	}
 	for _, tool := range response.Result.Tools {
@@ -260,13 +262,15 @@ func TestTheSchemaTellsAClientWhichToolsWrite(t *testing.T) {
 			if _, ok := tool.InputSchema.Properties["confirm"]; !ok {
 				t.Errorf("%s writes but has no confirm argument in its schema", tool.Name)
 			}
-			if tool.Annotations.ReadOnlyHint || !tool.Annotations.DestructiveHint {
-				t.Errorf("%s writes but is not annotated as such", tool.Name)
+			if tool.Annotations.ReadOnlyHint {
+				t.Errorf("%s writes but is annotated read-only", tool.Name)
+			}
+			if tool.Annotations.DestructiveHint != (tool.Name == "board_connector_call") {
+				t.Errorf("%s: destructive = %v", tool.Name, tool.Annotations.DestructiveHint)
 			}
 			continue
 		}
-		// Some non-gated tools still move a read cursor, so only the destructive hint is fixed.
-		if tool.Annotations.DestructiveHint {
+		if !tool.Annotations.ReadOnlyHint || tool.Annotations.DestructiveHint {
 			t.Errorf("%s only reads but is annotated as a write", tool.Name)
 		}
 		if _, ok := tool.InputSchema.Properties["confirm"]; ok {
@@ -277,12 +281,12 @@ func TestTheSchemaTellsAClientWhichToolsWrite(t *testing.T) {
 
 func TestEveryWriteToolIsInTheList(t *testing.T) {
 	// The list is the policy, so a write tool that is not in it would be a hole.
-	for _, name := range []string{"chat_send", "chat_ask", "board_post", "board_claim", "board_done", "board_lock", "board_unlock", "board_connector_call"} {
+	for _, name := range []string{"chat_send", "board_task", "board_lock", "board_connector_call"} {
 		if !mcp.IsWrite(name) {
 			t.Errorf("%s changes the board but IsWrite says it does not", name)
 		}
 	}
-	for _, name := range []string{"chat_who", "chat_wait", "chat_history", "board_inbox", "board_threads", "board_tasks", "board_slice", "board_connectors"} {
+	for _, name := range []string{"chat_read", "board_status", "board_slice", "board_connectors"} {
 		if mcp.IsWrite(name) {
 			t.Errorf("%s only reads but is treated as a write", name)
 		}
@@ -293,7 +297,7 @@ func TestPendingTokensAreBounded(t *testing.T) {
 	approval := mcp.NewApproval(time.Minute)
 	for i := 0; i < 400; i++ {
 		message := json.RawMessage(`{"message":"m` + string(rune('a'+i%26)) + `"}`)
-		approval.Issue("board_post", message)
+		approval.Issue("chat_send", message)
 	}
 	if pending := approval.Pending(); pending > 256 {
 		t.Fatalf("pending tokens grew to %d; the cap is 256", pending)
@@ -306,7 +310,7 @@ func TestHTTPHandlerAppliesItsOptionsToEverySession(t *testing.T) {
 	ts := httptest.NewServer(h)
 	defer ts.Close()
 
-	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"board_post","arguments":{"thread":"s","message":"hi"}}}`
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"chat_send","arguments":{"room":"s","message":"hi"}}}`
 	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/mcp?agent=remote", strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")

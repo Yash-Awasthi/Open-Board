@@ -22,7 +22,7 @@
 ## 2. Milestone 6.1 — Real Agent Execution Harness (complete)
 
 - **Thinker:** Claude Desktop reaches the board over stdio JSON-RPC through `ob mcp`;
-  `board_inbox`, `board_post` and `board_slice` remain the review surface.
+  `chat_read`, `chat_send` and `board_slice` remain the review surface.
 - **Doer:** OpenCode runs as a supervised child process. `POST /api/agents/run` claims the task as
   the agent, resolves its manifest, launches `opencode run --format json <prompt>`, and records the
   process in `pkg/agents/supervisor.go`.

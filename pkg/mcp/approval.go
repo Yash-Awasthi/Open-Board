@@ -19,14 +19,9 @@ import (
 // and a tool outside it cannot be made to need one by a caller. Keeping it a package-level list
 // rather than a per-call flag means adding a tool forces the decision to be made once.
 var WriteTools = map[string]bool{
-	// Chat sends post to the board just as board_post does; leaving them out would be a bypass.
-	"chat_send":    true,
-	"chat_ask":     true,
-	"board_post":   true,
-	"board_claim":  true,
-	"board_done":   true,
-	"board_lock":   true,
-	"board_unlock": true,
+	"chat_send":  true,
+	"board_task": true,
+	"board_lock": true,
 	// A connector call can change a system outside this board, so it costs the same
 	// approval as a board write: show the call, then run it with the token.
 	"board_connector_call": true,

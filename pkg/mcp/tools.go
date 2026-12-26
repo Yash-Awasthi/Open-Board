@@ -4,11 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/Yash-Awasthi/open-board/pkg/grammar"
 	"github.com/Yash-Awasthi/open-board/pkg/slice"
@@ -29,8 +32,11 @@ const moreUnread = "\n(more unread; call again)"
 
 var quoteLines = strings.NewReplacer("\r\n", "\n> ", "\n", "\n> ", "\r", "\n> ", "\u2028", "\n> ", "\u2029", "\n> ")
 
-func toolDefinitions(opts Options) []map[string]any {
-	tool := func(name, description string, readOnly bool, props map[string]any, required ...string) map[string]any {
+// toolDefinitions lists the tools. A client pays for this text in every
+// session, so related actions share one tool. maxWait is the longest block to
+// advertise to this client.
+func toolDefinitions(opts Options, maxWait int) []map[string]any {
+	tool := func(name, description string, props map[string]any, required ...string) map[string]any {
 		if required == nil {
 			required = []string{}
 		}
@@ -41,6 +47,9 @@ func toolDefinitions(opts Options) []map[string]any {
 				"description": "Token from the first call; omit to preview",
 			}
 		}
+		// Only a connector can destroy something or leave this machine. Clients
+		// ask the user before every call of a tool that claims either.
+		outside := name == "board_connector_call"
 		return map[string]any{
 			"name":        name,
 			"description": description,
@@ -49,97 +58,69 @@ func toolDefinitions(opts Options) []map[string]any {
 				"properties": props,
 				"required":   required,
 			},
-			"annotations": map[string]any{"readOnlyHint": readOnly && !write, "destructiveHint": write, "openWorldHint": name == "board_connector_call"},
+			"annotations": map[string]any{"readOnlyHint": !write, "destructiveHint": outside, "openWorldHint": outside},
 		}
 	}
+	plain := func(kind string) map[string]any { return map[string]any{"type": kind} }
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 	num := func(desc string) map[string]any { return map[string]any{"type": "number", "description": desc} }
-	boolean := func(desc string) map[string]any { return map[string]any{"type": "boolean", "description": desc} }
-	room := str("default \"chat\"")
+	room := str("Default \"chat\"")
 
 	return []map[string]any{
-		tool("chat_who", "List who is on the board, and your own name.",
-			true, map[string]any{}),
-		tool("chat_send", "Message agents or people.",
-			false, map[string]any{
-				"to":      str("Name(s), comma separated, or all"),
+		tool("chat_send", "Message agents or people. With wait, block for the reply.",
+			map[string]any{
+				"to":      str("Name(s), comma separated, or all. Omit to post to the room"),
 				"message": str("Text"),
 				"room":    room,
-			}, "to", "message"),
-		tool("chat_wait", "Block until someone mentions you. Use only when asked to listen.",
-			false, map[string]any{
-				"room":    room,
-				"timeout": num(fmt.Sprintf("Seconds, max %d", maxWait)),
-			}),
-		tool("chat_ask", "Message one agent and wait for the reply.",
-			false, map[string]any{
-				"to":      str("Name"),
-				"message": str("Question"),
-				"room":    room,
-				"timeout": num(fmt.Sprintf("Seconds, max %d", maxWait)),
-			}, "to", "message"),
-		tool("chat_history", "Read a room without marking it read.",
-			true, map[string]any{
+				"wait":    num(fmt.Sprintf("Seconds, max %d", maxWait)),
+			}, "message"),
+		tool("chat_read", "Read your unread messages. With wait, block until one arrives. With after or limit, show room history instead.",
+			map[string]any{
 				"room":  room,
-				"after": num("Only messages newer than this id"),
-				"limit": num("Default 30, max 200"),
+				"wait":  num(fmt.Sprintf("Seconds, max %d", maxWait)),
+				"after": num("Message id"),
+				"limit": num("Max 200"),
 			}),
-		tool("board_post", "Post to a thread, optionally starting with a status verb (working:, done:, stuck:, help:, review-ok:, review-fail:). 200-word cap.",
-			false, map[string]any{
-				"thread":  str("Thread"),
-				"message": str("Text"),
-			}, "thread", "message"),
-		tool("board_inbox", "Read your unread mentions in a thread without waiting.",
-			false, map[string]any{
-				"thread": str("Thread"),
-				"peek":   boolean("Keep them unread"),
-			}, "thread"),
-		tool("board_threads", "List threads.",
-			true, map[string]any{}),
-		tool("board_tasks", "List tasks.",
-			true, map[string]any{
-				"thread": str("Thread"),
-				"state":  str("queued, claimed, working, done or failed"),
+		tool("board_status", "Who is here, open tasks, file locks and rooms.",
+			map[string]any{
+				"room":  str("Only this room's tasks"),
+				"state": str("List tasks in this state: queued, claimed, working, done or failed"),
 			}),
-		tool("board_claim", "Claim a task under a lease.",
-			false, map[string]any{
-				"task_id": str("Task id"),
-				"lease":   num("Seconds, 30-3600, default 300"),
-			}, "task_id"),
-		tool("board_done", "Complete a task you hold.",
-			false, map[string]any{
-				"task_id": str("Task id"),
-				"summary": str("What changed"),
-			}, "task_id"),
-		tool("board_lock", "Lock a file before editing it.",
-			false, map[string]any{
-				"path": str("File path"),
-				"task": str("Task id"),
-			}, "path"),
-		tool("board_unlock", "Release your file lock.",
-			false, map[string]any{
-				"path":  str("File path"),
-				"force": boolean("Release anyone's lock; only if a human asks"),
-			}, "path"),
-		tool("board_slice", "Read part of a file by symbol or line range.",
-			true, map[string]any{
-				"path":   str("File path"),
-				"target": str("Symbol, or lines such as 10-60"),
+		tool("board_task", "Add, claim or update a task. claim without id takes the next free one.",
+			map[string]any{
+				"op":       map[string]any{"type": "string", "enum": []string{"add", "claim", "working", "done", "fail"}},
+				"id":       str("Task id"),
+				"title":    str("For add"),
+				"room":     room,
+				"after":    str("For add: id of the task it depends on"),
+				"contract": str("For add: interface to deliver"),
+				"note":     str("What changed, or why it failed"),
+				"lease":    num("Seconds, 30-3600, default 300"),
+			}, "op"),
+		tool("board_lock", "Lock files before editing them, or release them.",
+			map[string]any{
+				"paths":   map[string]any{"type": "array", "items": plain("string")},
+				"release": plain("boolean"),
+				"task":    str("Task id; done releases its locks"),
+			}, "paths"),
+		tool("board_slice", "Read parts of a file by symbol or line range.",
+			map[string]any{
+				"path":   plain("string"),
+				"target": str("Comma separated, such as Open,10-60"),
 			}, "path"),
 		tool("board_connectors", "List connectors (local MCP servers) and their tools.",
-			true, map[string]any{
+			map[string]any{
 				"connector": str("Name, to list its tools"),
 			}),
 		tool("board_connector_call", "Call a connector tool.",
-			false, map[string]any{
-				"connector": str("Connector"),
-				"tool":      str("Tool"),
-				"arguments": map[string]any{"type": "object"},
+			map[string]any{
+				"connector": plain("string"),
+				"tool":      plain("string"),
+				"arguments": plain("object"),
 				"thread":    str("Thread to note the call on"),
 			}, "connector", "tool"),
 	}
 }
-
 func decode(raw json.RawMessage, v any) error {
 	if len(raw) == 0 || string(raw) == "null" {
 		return nil
@@ -165,245 +146,43 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 	if text, stop, err := gateWrite(name, raw, s.opts); stop {
 		return text, err
 	}
-	me := s.me()
-	q := url.Values{}
-	get := func(path string) (string, error) {
-		var out json.RawMessage
-		if len(q) > 0 {
-			path += "?" + q.Encode()
-		}
-		err := c.call(ctx, http.MethodGet, path, nil, &out)
-		return pretty(out), err
-	}
-	send := func(method, path string, body map[string]any) (string, error) {
-		body["channel"] = c.Channel
-		var out json.RawMessage
-		err := c.call(ctx, method, path, body, &out)
-		return pretty(out), err
-	}
-	// render turns a broker reply into the short text the model reads.
-	render := func(format func(json.RawMessage) (string, error), method, path string, body map[string]any) (string, error) {
-		if body != nil {
-			body["channel"] = c.Channel
-		} else if len(q) > 0 {
-			path += "?" + q.Encode()
-		}
-		var out json.RawMessage
-		var payload any
-		if body != nil {
-			payload = body
-		}
-		if err := c.call(ctx, method, path, payload, &out); err != nil {
-			return "", err
-		}
-		return format(out)
-	}
-
 	switch name {
-	case "chat_who":
-		return s.who(ctx)
 	case "chat_send":
-		var a struct{ To, Message, Room string }
-		if err := decode(raw, &a); err != nil {
-			return "", err
-		}
-		ids, err := s.chatSend(ctx, or(a.Room, DefaultRoom), a.To, a.Message)
-		if err != nil {
-			return "", err
-		}
-		return fmt.Sprintf("sent as @%s to %s in %s (message %s)", me, a.To, or(a.Room, DefaultRoom), joinIDs(ids)), nil
-	case "chat_wait":
-		var a struct {
-			Room    string
-			Timeout float64
-		}
-		if err := decode(raw, &a); err != nil {
-			return "", err
-		}
-		room := or(a.Room, DefaultRoom)
-		events, more, err := s.wait(ctx, room, s.waitSeconds(a.Timeout))
-		if err != nil {
-			return "", err
-		}
-		if len(events) == 0 {
-			return fmt.Sprintf("no new messages for @%s in %s", me, room), nil
-		}
-		if more {
-			return formatEvents(events) + moreUnread, nil
-		}
-		return formatEvents(events), nil
-	case "chat_ask":
-		var a struct {
-			To, Message, Room string
-			Timeout           float64
-		}
-		if err := decode(raw, &a); err != nil {
-			return "", err
-		}
-		room := or(a.Room, DefaultRoom)
-		to := SanitizeName(a.To)
-		if to == "" {
-			return "", fmt.Errorf("to is required")
-		}
-		if _, err := s.chatSend(ctx, room, to, a.Message); err != nil {
-			return "", err
-		}
-		deadline := time.Now().Add(time.Duration(s.waitSeconds(a.Timeout)) * time.Second)
-		var got []event
-		for {
-			left := int(time.Until(deadline).Seconds())
-			if left <= 0 {
-				break
-			}
-			events, _, err := s.wait(ctx, room, left)
-			if err != nil {
-				if len(got) > 0 {
-					break
-				}
-				return "", err
-			}
-			got = append(got, events...)
-			if replied(events, to) {
-				return formatEvents(got), nil
-			}
-		}
-		if len(got) == 0 {
-			return fmt.Sprintf("sent; no reply from @%s yet", to), nil
-		}
-		return formatEvents(got) + fmt.Sprintf("\n(no reply from @%s yet)", to), nil
-	case "chat_history":
-		var a struct {
-			Room  string
-			After int64
-			Limit int
-		}
-		if err := decode(raw, &a); err != nil {
-			return "", err
-		}
-		if a.Limit <= 0 || a.Limit > 200 {
-			a.Limit = 30
-		}
-		q.Set("thread", or(a.Room, DefaultRoom))
-		q.Set("limit", fmt.Sprint(a.Limit))
-		path := "/api/events/recent?"
-		if a.After > 0 {
-			path = "/api/events?"
-			q.Set("after", fmt.Sprint(a.After))
-		}
-		var out struct {
-			Events []event `json:"events"`
-		}
-		if err := c.call(ctx, http.MethodGet, path+q.Encode(), nil, &out); err != nil {
-			return "", err
-		}
-		events := out.Events
-		sort.Slice(events, func(i, j int) bool { return events[i].ID < events[j].ID })
-		if len(events) == 0 {
-			return "the room is empty", nil
-		}
-		return formatEvents(events), nil
-
-	case "board_post":
-		var a struct{ Thread, Message, Actor string }
-		if err := decode(raw, &a); err != nil {
-			return "", err
-		}
-		return render(formatPost, http.MethodPost, "/api/post", map[string]any{
-			"thread": a.Thread, "actor": or(a.Actor, me), "content": a.Message,
-		})
-	case "board_inbox":
-		var a struct {
-			Agent, Thread string
-			Peek          bool
-		}
-		if err := decode(raw, &a); err != nil {
-			return "", err
-		}
-		q.Set("agent", or(a.Agent, me))
-		q.Set("thread", a.Thread)
-		q.Set("peek", fmt.Sprint(a.Peek))
-		q.Set("max_bytes", fmt.Sprint(maxReadBytes))
-		return render(formatInbox, http.MethodGet, "/api/inbox", nil)
-	case "board_threads":
-		return render(formatThreads, http.MethodGet, "/api/threads", nil)
-	case "board_tasks":
-		var a struct{ Thread, State string }
-		if err := decode(raw, &a); err != nil {
-			return "", err
-		}
-		if a.Thread != "" {
-			q.Set("thread", a.Thread)
-		}
-		if a.State != "" {
-			q.Set("state", a.State)
-		}
-		return render(formatTasks, http.MethodGet, "/api/tasks", nil)
-	case "board_claim":
-		var a struct {
-			TaskID string `json:"task_id"`
-			Agent  string
-			Lease  int
-		}
-		if err := decode(raw, &a); err != nil {
-			return "", err
-		}
-		return render(formatTask, http.MethodPost, "/api/claim", map[string]any{
-			"task_id": a.TaskID, "agent": or(a.Agent, me), "lease": a.Lease,
-		})
-	case "board_done":
-		var a struct {
-			TaskID  string `json:"task_id"`
-			Agent   string
-			Summary string
-		}
-		if err := decode(raw, &a); err != nil {
-			return "", err
-		}
-		return render(formatTask, http.MethodPost, "/api/done", map[string]any{
-			"task_id": a.TaskID, "agent": or(a.Agent, me), "summary": a.Summary,
-		})
+		return s.send(ctx, raw)
+	case "chat_read":
+		return s.read(ctx, raw)
+	case "board_status":
+		return s.status(ctx, raw)
+	case "board_task":
+		return s.task(ctx, raw)
 	case "board_lock":
-		var a struct{ Path, Task, Agent string }
-		if err := decode(raw, &a); err != nil {
-			return "", err
-		}
-		if _, err := send(http.MethodPost, "/api/locks", map[string]any{
-			"path": a.Path, "task": a.Task, "agent": or(a.Agent, me),
-		}); err != nil {
-			return "", err
-		}
-		return "locked " + a.Path, nil
-	case "board_unlock":
-		var a struct {
-			Path, Agent string
-			Force       bool
-		}
-		if err := decode(raw, &a); err != nil {
-			return "", err
-		}
-		q.Set("path", a.Path)
-		q.Set("agent", or(a.Agent, me))
-		q.Set("force", fmt.Sprint(a.Force))
-		if err := c.call(ctx, http.MethodDelete, "/api/locks?"+q.Encode(), nil, nil); err != nil {
-			return "", err
-		}
-		return "unlocked " + a.Path, nil
+		return s.lock(ctx, raw)
 	case "board_slice":
 		var a struct{ Path, Target string }
 		if err := decode(raw, &a); err != nil {
 			return "", err
 		}
-		return slice.Extract(a.Path, a.Target)
+		var b strings.Builder
+		for _, target := range strings.Split(a.Target, ",") {
+			part, err := slice.Extract(a.Path, target)
+			if err != nil {
+				return "", err
+			}
+			b.WriteString(part)
+		}
+		return b.String(), nil
 	case "board_connectors":
 		var a struct{ Connector string }
 		if err := decode(raw, &a); err != nil {
 			return "", err
 		}
+		path := "/api/connectors"
 		if a.Connector != "" {
-			q.Set("name", a.Connector)
-			return get("/api/connectors/tools")
+			path += "/tools?" + url.Values{"name": {a.Connector}}.Encode()
 		}
-		return get("/api/connectors")
+		var out json.RawMessage
+		err := c.call(ctx, http.MethodGet, path, nil, &out)
+		return pretty(out), err
 	case "board_connector_call":
 		var a struct {
 			Connector string
@@ -414,12 +193,275 @@ func (s *session) callTool(ctx context.Context, name string, raw json.RawMessage
 		if err := decode(raw, &a); err != nil {
 			return "", err
 		}
-		return send(http.MethodPost, "/api/connectors/call", map[string]any{
-			"thread": a.Thread, "connector": a.Connector, "tool": a.Tool, "arguments": a.Arguments,
-		})
+		var out json.RawMessage
+		err := c.call(ctx, http.MethodPost, "/api/connectors/call", map[string]any{
+			"channel": c.Channel, "thread": a.Thread, "connector": a.Connector, "tool": a.Tool, "arguments": a.Arguments,
+		}, &out)
+		return pretty(out), err
 	default:
 		return "", fmt.Errorf("unknown tool %q", name)
 	}
+}
+
+func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a struct {
+		To, Message, Room string
+		Wait              float64
+	}
+	if err := decode(raw, &a); err != nil {
+		return "", err
+	}
+	room := or(a.Room, DefaultRoom)
+	names := recipients(a.To)
+	if a.Wait > 0 && len(names) == 0 {
+		return "", fmt.Errorf("wait needs to")
+	}
+	ids, warnings, err := s.chatSend(ctx, room, names, a.Message)
+	if err != nil {
+		if len(ids) > 0 {
+			return "", fmt.Errorf("only %s was sent: %w", joinIDs(ids), err)
+		}
+		return "", err
+	}
+	sent := "sent " + joinIDs(ids)
+	for _, w := range warnings {
+		sent += "\nwarning: " + w
+	}
+	if a.Wait <= 0 {
+		return sent, nil
+	}
+
+	deadline := time.Now().Add(time.Duration(clampWait(a.Wait)) * time.Second)
+	var got []event
+	for {
+		left := int(math.Ceil(time.Until(deadline).Seconds()))
+		if left <= 0 {
+			break
+		}
+		events, more, err := s.wait(ctx, room, left)
+		if err != nil {
+			if len(got) > 0 {
+				break
+			}
+			return "", fmt.Errorf("%s, but waiting failed: %w", sent, err)
+		}
+		got = append(got, events...)
+		if replied(events, names) {
+			if more {
+				return formatEvents(got) + moreUnread, nil
+			}
+			return formatEvents(got), nil
+		}
+		if more {
+			// Reading on would outgrow one result; the rest stays unread.
+			return formatEvents(got) + moreUnread, nil
+		}
+	}
+	if len(got) == 0 {
+		return sent + "; no reply yet", nil
+	}
+	return formatEvents(got) + "\n(no reply from @" + strings.Join(names, ", @") + " yet)", nil
+}
+
+func (s *session) read(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a struct {
+		Room  string
+		Wait  float64
+		After int64
+		Limit int
+	}
+	if err := decode(raw, &a); err != nil {
+		return "", err
+	}
+	room := or(a.Room, DefaultRoom)
+	if a.After > 0 || a.Limit > 0 {
+		return s.history(ctx, room, a.After, a.Limit)
+	}
+	events, more, err := s.wait(ctx, room, clampWait(a.Wait))
+	if err != nil {
+		return "", err
+	}
+	if len(events) == 0 {
+		return "no new messages in " + room, nil
+	}
+	if more {
+		return formatEvents(events) + moreUnread, nil
+	}
+	return formatEvents(events), nil
+}
+
+func (s *session) history(ctx context.Context, room string, after int64, limit int) (string, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 30
+	}
+	q := url.Values{"thread": {room}, "limit": {fmt.Sprint(limit)}}
+	path := "/api/events/recent?"
+	if after > 0 {
+		path = "/api/events?"
+		q.Set("after", fmt.Sprint(after))
+	}
+	var out struct {
+		Events []event `json:"events"`
+	}
+	if err := s.c.call(ctx, http.MethodGet, path+q.Encode(), nil, &out); err != nil {
+		return "", err
+	}
+	if len(out.Events) == 0 {
+		return "nothing in " + room, nil
+	}
+	sort.Slice(out.Events, func(i, j int) bool { return out.Events[i].ID < out.Events[j].ID })
+	return formatEvents(out.Events), nil
+}
+
+func (s *session) status(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a struct{ Room, State string }
+	if err := decode(raw, &a); err != nil {
+		return "", err
+	}
+	var out struct {
+		Agents  []agentRow  `json:"agents"`
+		Tasks   []taskRow   `json:"tasks"`
+		Locks   []lockRow   `json:"locks"`
+		Threads []threadRow `json:"threads"`
+	}
+	q := url.Values{}
+	if a.Room != "" {
+		q.Set("thread", a.Room)
+	}
+	if a.State != "" {
+		q.Set("state", a.State)
+	}
+	for _, path := range []string{"/api/agents", "/api/tasks?" + q.Encode(), "/api/locks", "/api/threads"} {
+		if err := s.c.call(ctx, http.MethodGet, path, nil, &out); err != nil {
+			return "", err
+		}
+	}
+	parts := []string{formatAgents(out.Agents, s.me(), time.Now())}
+	for _, part := range []string{formatTasks(out.Tasks, a.State != ""), s.formatLocks(out.Locks), formatThreads(out.Threads)} {
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	return strings.Join(parts, "\n"), nil
+}
+
+func (s *session) task(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a struct {
+		Op, ID, Title, Room, After, Contract, Note string
+		Lease                                      int
+	}
+	if err := decode(raw, &a); err != nil {
+		return "", err
+	}
+	if a.ID == "" && a.Op != "add" && a.Op != "claim" {
+		return "", fmt.Errorf("%s needs id", or(a.Op, "op"))
+	}
+	var out struct {
+		Task taskRow `json:"task"`
+	}
+	post := func(path string, body map[string]any) (string, error) {
+		body["channel"] = s.c.Channel
+		if err := s.c.call(ctx, http.MethodPost, path, body, &out); err != nil {
+			return "", err
+		}
+		return out.Task.line(), nil
+	}
+	switch a.Op {
+	case "add":
+		return post("/api/tasks", map[string]any{
+			"thread": or(a.Room, DefaultRoom), "id": a.ID, "title": a.Title, "contract": a.Contract, "depends_on": a.After,
+		})
+	case "claim":
+		return post("/api/claim", map[string]any{
+			"task_id": a.ID, "next": a.ID == "", "thread": a.Room, "agent": s.me(), "lease": a.Lease,
+		})
+	case "done":
+		return post("/api/done", map[string]any{"task_id": a.ID, "agent": s.me(), "summary": a.Note})
+	case "working", "fail":
+		if err := s.c.call(ctx, http.MethodGet, "/api/tasks/get?"+url.Values{"id": {a.ID}}.Encode(), nil, &out); err != nil {
+			return "", err
+		}
+		verb := map[string]string{"working": "working", "fail": "failed"}[a.Op]
+		_, warnings, err := s.post(ctx, out.Task.Thread, strings.TrimSpace(verb+": "+a.ID+" "+a.Note))
+		if err != nil {
+			return "", err
+		}
+		if len(warnings) > 0 {
+			return "", fmt.Errorf("%s", strings.Join(warnings, "; "))
+		}
+		return a.ID + " " + verb, nil
+	default:
+		return "", fmt.Errorf("op must be add, claim, working, done or fail")
+	}
+}
+
+func (s *session) lock(ctx context.Context, raw json.RawMessage) (string, error) {
+	var a struct {
+		Paths   pathList
+		Release bool
+		Task    string
+	}
+	if err := decode(raw, &a); err != nil {
+		return "", err
+	}
+	if len(a.Paths) == 0 {
+		return "", fmt.Errorf("paths is required")
+	}
+	var ok, failed []string
+	for _, path := range a.Paths {
+		full := s.absPath(path)
+		var err error
+		if a.Release {
+			q := url.Values{"path": {full}, "agent": {s.me()}}
+			err = s.c.call(ctx, http.MethodDelete, "/api/locks?"+q.Encode(), nil, nil)
+		} else {
+			err = s.c.call(ctx, http.MethodPost, "/api/locks", map[string]any{
+				"channel": s.c.Channel, "path": full, "task": a.Task, "agent": s.me(),
+			}, nil)
+		}
+		if err != nil {
+			failed = append(failed, path+": "+err.Error())
+			continue
+		}
+		ok = append(ok, path)
+	}
+	verb := "locked "
+	if a.Release {
+		verb = "released "
+	}
+	if len(failed) == 0 {
+		return verb + strings.Join(ok, ", "), nil
+	}
+	text := strings.Join(failed, "\n")
+	if len(ok) > 0 {
+		text = verb + strings.Join(ok, ", ") + "\nnot " + text
+	}
+	return "", fmt.Errorf("%s", text)
+}
+
+// absPath resolves a path where the client works. The broker runs in another
+// folder, so sending it a relative path would lock the wrong file. A remote
+// client's folder is unknown; its paths go through as they are.
+func (s *session) absPath(path string) string {
+	if s.c.PID == 0 {
+		return path
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return path
+}
+
+// pathList also accepts the bare string models sometimes send for one path.
+type pathList []string
+
+func (p *pathList) UnmarshalJSON(data []byte) error {
+	var one string
+	if json.Unmarshal(data, &one) == nil {
+		*p = pathList{one}
+		return nil
+	}
+	return json.Unmarshal(data, (*[]string)(p))
 }
 
 type event struct {
@@ -430,63 +472,47 @@ type event struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
-func (s *session) who(ctx context.Context) (string, error) {
-	var out struct {
-		Agents []struct {
-			Name     string    `json:"name"`
-			State    string    `json:"state"`
-			LastSeen time.Time `json:"last_seen"`
-			Alive    *bool     `json:"alive,omitempty"`
-		} `json:"agents"`
-	}
-	if err := s.c.call(ctx, http.MethodGet, "/api/agents", nil, &out); err != nil {
-		return "", err
-	}
-	var b strings.Builder
-	fmt.Fprintf(&b, "you are @%s\n", s.me())
-	if len(out.Agents) == 0 {
-		b.WriteString("nobody else has joined yet")
-		return b.String(), nil
-	}
-	for _, a := range out.Agents {
-		seen := "never"
-		if !a.LastSeen.IsZero() {
-			seen = time.Since(a.LastSeen).Round(time.Second).String() + " ago"
-		}
-		fmt.Fprintf(&b, "@%s  %s  last seen %s\n", a.Name, a.State, seen)
-	}
-	return strings.TrimRight(b.String(), "\n"), nil
-}
-
-// chatSend posts message to recipients, splitting it under the word cap.
-func (s *session) chatSend(ctx context.Context, room, to, message string) ([]int64, error) {
-	var mentions []string
+// recipients turns "codex, @claude" into board names.
+func recipients(to string) []string {
+	var names []string
 	for _, n := range strings.FieldsFunc(to, func(r rune) bool { return r == ',' || r == ' ' || r == ';' }) {
 		if n = SanitizeName(n); n != "" {
-			mentions = append(mentions, "@"+n)
+			names = append(names, n)
 		}
 	}
-	if len(mentions) == 0 {
-		return nil, fmt.Errorf("to is required: a name, several names, or all")
-	}
+	return names
+}
+
+// chatSend posts message to names, or to the room when there are none,
+// splitting it under the word cap.
+func (s *session) chatSend(ctx context.Context, room string, names []string, message string) (ids []int64, warnings []string, err error) {
 	message = strings.TrimSpace(message)
 	if message == "" {
-		return nil, fmt.Errorf("message is required")
+		return nil, nil, fmt.Errorf("message is required")
 	}
-	var ids []int64
+	mentions := make([]string, len(names))
+	for i, n := range names {
+		mentions[i] = "@" + n
+	}
 	for _, part := range splitWords(message, grammar.WordCap-len(mentions)-10) {
-		var out struct {
-			Event event `json:"event"`
-		}
-		err := s.c.call(ctx, http.MethodPost, "/api/post", map[string]any{
-			"channel": s.c.Channel, "thread": room, "actor": s.me(), "content": addressed(part, mentions),
-		}, &out)
+		id, warned, err := s.post(ctx, room, addressed(part, mentions))
 		if err != nil {
-			return ids, err
+			return ids, warnings, err
 		}
-		ids = append(ids, out.Event.ID)
+		ids, warnings = append(ids, id), append(warnings, warned...)
 	}
-	return ids, nil
+	return ids, warnings, nil
+}
+
+func (s *session) post(ctx context.Context, room, content string) (int64, []string, error) {
+	var out struct {
+		Event    event    `json:"event"`
+		Warnings []string `json:"warnings"`
+	}
+	err := s.c.call(ctx, http.MethodPost, "/api/post", map[string]any{
+		"channel": s.c.Channel, "thread": room, "actor": s.me(), "content": content,
+	}, &out)
+	return out.Event.ID, out.Warnings, err
 }
 
 // addressed puts mentions where they keep the message valid: after a status
@@ -509,18 +535,27 @@ func addressed(text string, mentions []string) string {
 	return tag + " " + text
 }
 
+// splitWords cuts text into parts of at most max words, keeping the line breaks
+// and indentation inside each part so code survives.
 func splitWords(text string, max int) []string {
-	words := strings.Fields(text)
-	if len(words) <= max {
-		return []string{text}
-	}
 	var parts []string
-	for len(words) > 0 {
-		n := min(max, len(words))
-		parts = append(parts, strings.Join(words[:n], " "))
-		words = words[n:]
+	start, words, inWord := 0, 0, false
+	for i, r := range text {
+		if unicode.IsSpace(r) {
+			inWord = false
+			continue
+		}
+		if inWord {
+			continue
+		}
+		inWord = true
+		if words == max {
+			parts = append(parts, strings.TrimSpace(text[start:i]))
+			start, words = i, 0
+		}
+		words++
 	}
-	return parts
+	return append(parts, strings.TrimSpace(text[start:]))
 }
 
 // wait long-polls the inbox for messages from others, in slices the broker accepts.
@@ -544,37 +579,49 @@ func (s *session) wait(ctx context.Context, room string, seconds int) ([]event, 
 }
 
 // unreadNotice tells a busy agent about mail without it having to check. It
-// carries a count only, never message text.
+// carries counts only, never message text, and the broker reports the same
+// mail once rather than on every call.
 func (s *session) unreadNotice(ctx context.Context) string {
-	q := url.Values{"agent": {s.me()}, "thread": {DefaultRoom}, "others": {"1"}, "peek": {"1"}}
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
 	var out struct {
-		Events []event `json:"events"`
+		Threads []Unread `json:"threads"`
 	}
-	if err := s.c.call(ctx, http.MethodGet, "/api/inbox?"+q.Encode(), nil, &out); err != nil || len(out.Events) == 0 {
+	q := url.Values{"agent": {s.me()}, "once": {"1"}}
+	if err := s.c.call(ctx, http.MethodGet, "/api/unread?"+q.Encode(), nil, &out); err != nil || len(out.Threads) == 0 {
 		return ""
 	}
-	return fmt.Sprintf("\n---\nUnread: %d in %s. Call chat_wait to read.", len(out.Events), DefaultRoom)
+	return "\n---\n" + UnreadText(out.Threads)
 }
 
-func (s *session) waitSeconds(v float64) int {
-	n := int(v)
-	if n <= 0 {
-		s.mu.Lock()
-		n = s.defaultWait
-		s.mu.Unlock()
-	}
-	if n <= 0 {
-		n = defaultWait
-	}
-	return min(n, maxWait)
+// Unread is one room's unread count.
+type Unread struct {
+	Thread string `json:"thread"`
+	Unread int    `json:"unread"`
 }
 
-func replied(events []event, from string) bool {
+// UnreadText is the notice for unread mail. It holds no peer text: clients show
+// it outside a message, where a peer's words could pass for the user's.
+func UnreadText(threads []Unread) string {
+	parts := make([]string, 0, len(threads))
+	for i, t := range threads {
+		if i == 5 {
+			parts = append(parts, "more")
+			break
+		}
+		parts = append(parts, fmt.Sprintf("%d in %s", t.Unread, t.Thread))
+	}
+	return "Unread: " + strings.Join(parts, ", ") + ". Use chat_read."
+}
+
+func clampWait(v float64) int { return int(min(max(v, 0), maxWait)) }
+
+func replied(events []event, names []string) bool {
 	for _, e := range events {
-		if from == "all" || strings.EqualFold(e.ActorID, from) {
-			return true
+		for _, n := range names {
+			if n == "all" || strings.EqualFold(e.ActorID, n) {
+				return true
+			}
 		}
 	}
 	return false
@@ -582,17 +629,18 @@ func replied(events []event, from string) bool {
 
 func formatEvents(events []event) string {
 	var b strings.Builder
+	today := time.Now().Format("01-02 ")
 	for i, e := range events {
 		if i > 0 {
 			b.WriteByte('\n')
 		}
 		// Continuation lines are quoted so a message cannot forge a header line.
 		content := quoteLines.Replace(e.Content)
-		fmt.Fprintf(&b, "[#%d %s @%s] %s", e.ID, e.CreatedAt.Local().Format("15:04:05"), e.ActorID, content)
+		at := strings.TrimPrefix(e.CreatedAt.Local().Format("01-02 15:04"), today)
+		fmt.Fprintf(&b, "[#%d %s @%s] %s", e.ID, at, e.ActorID, content)
 	}
 	return b.String()
 }
-
 func joinIDs(ids []int64) string {
 	parts := make([]string, len(ids))
 	for i, id := range ids {

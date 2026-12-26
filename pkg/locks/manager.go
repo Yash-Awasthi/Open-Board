@@ -64,6 +64,9 @@ func (m *Manager) Acquire(path, taskID, agent string) (*db.FileLock, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !ok && holder != nil && holder.OwnerAgent == agent {
+		return holder, nil
+	}
 	if !ok {
 		return nil, &HeldError{Holder: holder}
 	}
