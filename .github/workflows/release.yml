@@ -1,0 +1,44 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  build:
+    needs: create
+    permissions:
+      contents: write
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, file: ob, name: ob-linux-x64 }
+          - { os: windows-latest, file: ob.exe, name: ob-windows-x64.exe }
+          - { os: macos-latest, file: ob, name: ob-macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --locked
+      - run: cargo build --locked --release
+      - run: |
+          cp "target/release/${{ matrix.file }}" "${{ matrix.name }}"
+          gh release upload "$GITHUB_REF_NAME" "${{ matrix.name }}"
+        env:
+          GH_TOKEN: ${{ github.token }}

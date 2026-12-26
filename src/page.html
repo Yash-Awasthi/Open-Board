@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Open-Board</title>
+<style>
+  :root { color-scheme: light dark; --line: light-dark(#d8d8d2, #3a3a37); --soft: light-dark(#5d5d57, #a9a9a2);
+    --ok: light-dark(#1c6b3a, #7ccf98); --bad: light-dark(#a3271c, #ff9c8f); --busy: light-dark(#1d5a96, #8fc1f2); }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 70rem; margin: 0 auto; padding: 1.5rem 1rem;
+    background: light-dark(#fbfbf8, #1b1b19); color: light-dark(#1d1d1a, #ecece6); }
+  h1 { font-size: 1.25rem; margin: 0; }
+  h2 { font-size: 1rem; margin: 0; }
+  header, .top { display: flex; flex-wrap: wrap; gap: .5rem 1rem; align-items: baseline; }
+  .top button { margin-left: auto; }
+  section { border-top: 1px solid var(--line); padding: 1rem 0; margin-top: 1rem; }
+  .soft { color: var(--soft); }
+  table { border-collapse: collapse; width: 100%; margin-top: .5rem; }
+  th, td { text-align: left; vertical-align: top; padding: .3rem .75rem .3rem 0; }
+  th { font-weight: 600; color: var(--soft); }
+  td.receipt { white-space: pre-wrap; overflow-wrap: anywhere; width: 55%; }
+  .done, .ready { color: var(--ok); } .failed { color: var(--bad); } .running, .open { color: var(--busy); }
+  .wide { overflow-x: auto; }
+  button { font: inherit; padding: .25rem .75rem; cursor: pointer; }
+</style>
+<header><h1>Open-Board</h1><span id="note" role="status" class="soft">Connecting</span></header>
+<p id="workers" class="soft"></p>
+<main id="plans"></main>
+<script>
+const $ = (id) => document.getElementById(id);
+// The token arrives after the #, which browsers do not send anywhere.
+const given = location.hash.slice(1);
+if (given) { sessionStorage.setItem("token", given); history.replaceState(null, "", "/"); }
+const token = sessionStorage.getItem("token") || "";
+const auth = { headers: { Authorization: "Bearer " + token } };
+
+// Everything is set as text. What workers write must never become markup.
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  if (text !== undefined) e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+
+function planView({ plan, repo, tasks, spent }) {
+  const s = el("section");
+  const top = el("div", undefined, "top");
+  top.append(el("h2", `${plan.id}. ${plan.goal}`), el("span", plan.state, plan.state),
+    el("span", `${repo}, ${tasks.filter((t) => t.state === "done").length} of ${tasks.length} done, $${spent.cost_usd.toFixed(3)}, ` +
+      `${spent.tokens_in + spent.tokens_cached} tokens in (${spent.tokens_cached} cached), ${spent.tokens_out} out`, "soft"));
+  if (plan.state === "open") {
+    const b = el("button", "Cancel plan");
+    b.onclick = async () => {
+      if (!confirm(`Cancel plan ${plan.id} and stop its workers?`)) return;
+      b.disabled = true;
+      const r = await fetch(`/api/plans/${plan.id}/cancel`, { method: "POST", ...auth }).catch(() => null);
+      if (!r || !r.ok) { b.disabled = false; $("note").textContent = "The plan could not be cancelled"; }
+    };
+    top.append(b);
+  }
+  const table = el("table"), head = el("tr"), wide = el("div", undefined, "wide");
+  for (const h of ["Task", "State", "Worker", "Tries", "Result"]) { const th = el("th", h); th.scope = "col"; head.append(th); }
+  table.append(head);
+  for (const t of tasks) {
+    const row = el("tr");
+    const tries = t.failures + (["queued", "skipped", "cancelled"].includes(t.state) ? 0 : 1);
+    row.append(el("td", t.key), el("td", t.state, t.state), el("td", t.worker || ""), el("td", tries),
+      el("td", t.receipt || t.feedback || t.goal, "receipt"));
+    table.append(row);
+  }
+  wide.append(table);
+  s.append(top, wide);
+  return s;
+}
+
+async function follow() {
+  let since = 0, first = true;
+  for (;;) {
+    try {
+      // The first request must not wait for a change.
+      const r = await fetch(`/api/state?since=${first ? Number.MAX_SAFE_INTEGER : since}`, auth);
+      if (r.status === 401) { $("note").textContent = "Open this page with: ob open"; return; }
+      if (!r.ok) throw new Error(await r.text());
+      const d = await r.json();
+      if (first || d.version !== since) {
+        $("workers").textContent = "Workers: " + d.workers.map((w) => `${w.name} (${w.state})`).join(", ");
+        $("plans").replaceChildren(...(d.plans.length ? d.plans.map(planView) : [el("p", "No plans yet.")]));
+      }
+      since = d.version; first = false;
+      $("note").textContent = "Live";
+    } catch {
+      $("note").textContent = "No connection to the board, trying again";
+      first = true;
+      await new Promise((ok) => setTimeout(ok, 2000));
+    }
+  }
+}
+follow();
+</script>
+</html>
