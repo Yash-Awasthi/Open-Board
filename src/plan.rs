@@ -49,6 +49,9 @@ pub struct TaskSpec {
     /// Name of a command the user defined for the repository.
     #[serde(default)]
     pub check: Option<String>,
+    /// The only worker that may do it. Set when the user asks one by name.
+    #[serde(skip)]
+    pub worker: Option<String>,
 }
 
 /// A path in the form used for comparisons: forward slashes, no `.` parts.

@@ -44,7 +44,8 @@ pub enum Choice<'a> {
 
 /// `workers` are those that can start now or later; `busy` counts their running tasks.
 pub fn choose<'a>(task: &Task, workers: &'a [Worker], busy: &HashMap<String, usize>, records: &[Record]) -> Choice<'a> {
-    let able: Vec<&Worker> = workers.iter().filter(|w| w.extra(task.kind).is_some()).collect();
+    let able: Vec<&Worker> =
+        workers.iter().filter(|w| w.extra(task.kind).is_some() && task.pin.as_ref().is_none_or(|p| *p == w.name)).collect();
     let Some(top) = able.iter().map(|w| w.tier).max() else { return Choice::Nobody };
     let steps = u8::try_from(task.failures / TRIES_PER_TIER).unwrap_or(u8::MAX);
     let want = first_tier(task.level).saturating_add(steps).min(top);

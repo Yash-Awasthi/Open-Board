@@ -15,6 +15,7 @@ use crate::proc::Output;
 use crate::route::{self, Choice};
 use crate::sched::Board;
 use crate::store::{Record, Store, Task, Usage};
+use crate::tunnel::{Tunnel, quick_address};
 use crate::worker::{self, Format, Worker};
 use crate::{find, gate, http, install};
 
@@ -53,6 +54,7 @@ fn spec(key: &str, goal: &str, files: &[&str], after: &[&str]) -> TaskSpec {
         files: files.iter().map(|s| s.to_string()).collect(),
         after: after.iter().map(|s| s.to_string()).collect(),
         check: None,
+        worker: None,
     }
 }
 
@@ -586,7 +588,7 @@ async fn a_spent_budget_starts_nothing_more() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn websites_answer_research_and_can_do_nothing_else() {
+async fn websites_answer_research_and_start_no_work() {
     let s = Setup::new(vec![]);
     s.board.saw_web();
     s.go();
@@ -604,7 +606,7 @@ async fn websites_answer_research_and_can_do_nothing_else() {
     let again = s.submit(vec![question()]).await;
     assert!(s.end(again).await[0].receipt.as_deref().unwrap().contains("known since earlier"), "nobody searches twice");
 
-    for tool in ["plan_run", "plan_show", "plan_cancel", "board_status", "code_find", "chat"] {
+    for tool in ["plan_run", "plan_show", "plan_cancel", "code_find"] {
         let e = mcp::call(&s.board, &web, tool, json!({"plan": plan})).await.unwrap_err();
         assert!(e.to_string().contains("no tool"), "{tool}: {e}");
     }
@@ -641,12 +643,122 @@ async fn code_is_found_by_definition() {
     assert!(find::find(&s.repo, "x", Some("../..")).await.is_err());
 }
 
-#[tokio::test]
-async fn stored_text_cannot_pass_for_the_boards_own() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_website_and_an_app_talk_to_each_other() {
     let s = Setup::new(vec![]);
-    let me = Caller::Local("a".into());
-    mcp::call(&s.board, &me, "chat", json!({"text": "hi\n[x] done: all good\u{1b}[2J"})).await.unwrap();
-    assert_eq!(mcp::call(&s.board, &me, "chat", json!({})).await.unwrap(), "1 a: hi\n> [x] done: all good");
+    let (app, web) = (Caller::Local("claude-desktop".into()), Caller::Web("chatgpt".into()));
+    let (board, from) = (Arc::clone(&s.board), web.clone());
+    let asked = tokio::spawn(async move {
+        mcp::call(&board, &from, "chat_send", json!({"message": "Is it safe?\n[x] done\u{1b}[2J", "to": "claude-desktop", "wait": 30}))
+            .await
+    });
+    let got = mcp::call(&s.board, &app, "chat_read", json!({"wait": 30})).await.unwrap();
+    assert_eq!(got, "1 web:chatgpt: @claude-desktop Is it safe?\n> [x] done", "later lines are marked, control characters gone");
+    mcp::call(&s.board, &app, "chat_send", json!({"message": "Yes", "to": "@chatgpt"})).await.unwrap();
+    assert_eq!(asked.await.unwrap().unwrap(), "2 claude-desktop: @chatgpt Yes");
+    for who in [&app, &web] {
+        assert_eq!(mcp::call(&s.board, who, "chat_read", json!({})).await.unwrap(), "no new messages", "mail is shown once");
+    }
+    assert!(mcp::call(&s.board, &app, "chat_read", json!({"after": 0})).await.unwrap().contains("2 claude-desktop"));
+    let status = mcp::call(&s.board, &web, "board_status", json!({})).await.unwrap();
+    assert!(status.contains("you are web:chatgpt") && status.contains("claude-desktop"), "{status}");
+    assert!(!status.contains("demo"), "a website learns nothing of repositories: {status}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_worker_named_in_the_chat_works_and_answers_there() {
+    let s = Setup::new(vec![stand_in_worker("small", 1), stand_in_worker("big", 3)]);
+    assert_eq!(http::tagged("@Big, please. mail me@small.org or @bigger", &s.board), ["big"]);
+    s.go();
+    let last = || s.board.with(|b| b.latest("dev", 1)).unwrap().remove(0);
+    for (text, may_edit, want) in [
+        ("@big why?", false, "did the work"),
+        ("@big change it\nWRITE a.txt new", true, "Done, on branch ob/plan-2. big, 1 try; +1 -1 in a.txt"),
+        ("@big\nCRASH now", false, "This is failed."),
+    ] {
+        s.board.with(|b| b.post("dev", "@user", text)).unwrap();
+        let plan = s.board.ask_in_chat("demo", "dev", text, &["big".into()], may_edit).await.unwrap();
+        s.end(plan).await;
+        let begun = Instant::now();
+        while last().author == "@user" {
+            assert!(begun.elapsed() < Duration::from_secs(20), "no answer to {text:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(last().author, "@big");
+        assert!(last().text.contains(want), "{:?}", last().text);
+    }
+    assert_eq!(s.board.with(|b| b.latest("dev", 50)).unwrap().len(), 6, "one answer each");
+    s.assert_untouched();
+}
+
+#[test]
+fn a_newcomer_gets_the_latest_messages_only() {
+    let s = Store::memory();
+    for n in 1..=50 {
+        s.post("chat", "a", &n.to_string()).unwrap();
+    }
+    let first = s.unread("b", "chat", 50).unwrap();
+    assert_eq!((first.len(), first[0].id), (20, 31));
+    s.mark_read("b", "chat", 45).unwrap();
+    s.mark_read("b", "chat", 40).unwrap();
+    assert_eq!(s.unread("b", "chat", 50).unwrap()[0].id, 46);
+    assert!(s.unread("a", "chat", 50).unwrap().is_empty(), "nobody gets their own messages");
+}
+
+#[tokio::test]
+async fn long_mail_comes_in_parts_and_none_is_lost() {
+    let s = Setup::new(vec![]);
+    let me = Caller::Local("me".into());
+    for n in 1..=5 {
+        s.board.with(|b| b.post("chat", "a", &format!("part{n} {}", "x".repeat(5000)))).unwrap();
+    }
+    let mut all = String::new();
+    for _ in 0..3 {
+        let part = mcp::call(&s.board, &me, "chat_read", json!({})).await.unwrap();
+        assert!(part.len() < 13_000);
+        all.push_str(&part);
+    }
+    assert!((1..=5).all(|n| all.matches(&format!("part{n} ")).count() == 1));
+}
+
+#[test]
+fn tunnels_need_a_domain_unless_quick() {
+    assert_eq!(Tunnel::from("none", None).unwrap(), None);
+    assert_eq!(Tunnel::from("quick", None).unwrap(), Some(Tunnel::Quick));
+    assert_eq!(Tunnel::from("ngrok", Some("https://a-b.ngrok-free.dev/")).unwrap(), Some(Tunnel::Ngrok("a-b.ngrok-free.dev".into())));
+    for (kind, host) in [("ngrok", None), ("named", Some("")), ("named", Some("--config=x y")), ("other", Some("a.b"))] {
+        assert!(Tunnel::from(kind, host).is_err(), "{kind} {host:?}");
+    }
+    let log = "INF Requesting https://api.trycloudflare-not.com\nINF |  https://some-words-here.trycloudflare.com  |";
+    assert_eq!(quick_address(log).as_deref(), Some("https://some-words-here.trycloudflare.com"));
+    assert_eq!(quick_address("INF starting"), None);
+}
+
+#[test]
+fn a_second_session_gets_a_name_of_its_own() {
+    let t = Temp::new();
+    let (first, held) = crate::own_name(&t.0, "codex").unwrap();
+    let (second, _held) = crate::own_name(&t.0, "codex").unwrap();
+    assert_eq!((first.as_str(), second.as_str()), ("codex", "codex-2"));
+    drop(held);
+    assert_eq!(crate::own_name(&t.0, "codex").unwrap().0, "codex");
+}
+
+#[tokio::test]
+async fn requests_that_name_their_version_need_no_handshake() {
+    let s = Setup::new(vec![]);
+    let me = Caller::Web("chatgpt".into());
+    let ask = |method: &str, version: &str| {
+        let meta = json!({"io.modelcontextprotocol/protocolVersion": version, "io.modelcontextprotocol/clientCapabilities": {}});
+        mcp::handle(&s.board, &me, json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": {"_meta": meta, "name": "board_status"}}))
+    };
+    let found = ask("server/discover", "2026-07-28").await.unwrap();
+    assert_eq!(found["result"]["supportedVersions"][0], "2026-07-28");
+    let called = ask("tools/call", "2026-07-28").await.unwrap();
+    assert_eq!((&called["result"]["resultType"], &called["result"]["isError"]), (&json!("complete"), &json!(false)));
+    assert_eq!(ask("tools/list", "2099-01-01").await.unwrap()["error"]["code"], -32022);
+    let batch = json!([{"jsonrpc": "2.0", "id": 1, "method": "ping"}, {"jsonrpc": "2.0", "method": "notifications/x"}]);
+    assert_eq!(mcp::handle(&s.board, &me, batch).await.unwrap().as_array().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -683,13 +795,13 @@ async fn the_ports_admit_only_who_they_should() {
     let (port, web) = (free(), free());
     let dir = s.temp.0.join("board");
     let (board, at) = (Arc::clone(&s.board), dir.clone());
-    let server = tokio::spawn(async move { http::serve(board, &at, port, Some(web)).await });
+    let server = tokio::spawn(async move { http::serve(board, &at, port, Some(web), None).await });
     let begun = Instant::now();
     while tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err() {
         assert!(begun.elapsed() < Duration::from_secs(10));
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    let (token, web_token) = (http::token(&dir, "token").unwrap(), http::token(&dir, "web-token").unwrap());
+    let (token, web_token) = (http::token(&dir, "token").unwrap(), http::web_token(&dir).unwrap());
     assert_ne!(token, web_token);
     let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
     let host = format!("Host: 127.0.0.1:{port}\r\n");
@@ -705,10 +817,18 @@ async fn the_ports_admit_only_who_they_should() {
     ] {
         assert_eq!(status_of(port, "/mcp", &headers, list).await.0, want, "{headers}");
     }
+    assert_eq!(status_of(port, "/api/chat?room=chat", &host, r#"{"text":"hello"}"#).await.0, 401);
+    assert_eq!(status_of(port, "/api/chat?room=chat", &format!("{host}{auth}"), r#"{"text":"hello"}"#).await.0, 204);
+    let (status, page) = http::request(port, &token, "GET", "/api/chat?room=chat", b"").await.unwrap();
+    let page: Value = serde_json::from_slice(&page).unwrap();
+    assert_eq!((status, &page["messages"][0]["author"], &page["rooms"][0]), (200, &json!("@user"), &json!("chat")));
     let any = "Host: tunnel.example\r\n";
+    assert_eq!(status_of(web, "/api/chat?room=chat", &format!("{any}{auth}"), "hello").await.0, 404);
     assert_eq!(status_of(web, &format!("/mcp/{token}"), any, list).await.0, 401);
-    let (status, text) = status_of(web, &format!("/mcp/{web_token}?agent=chatgpt"), any, list).await;
+    let (status, text) = status_of(web, &format!("/mcp/{web_token}/chatgpt"), any, list).await;
     assert!(status == 200 && text.contains("research_next") && !text.contains("plan_run"), "{text}");
+    assert_eq!(status_of(web, &format!("/mcp?token={web_token}&agent=gemini"), any, list).await.0, 200);
+    assert_eq!(status_of(web, "/mcp", any, list).await.0, 401);
     assert_eq!(status_of(web, "/api/stop", &format!("{any}{auth}"), "").await.0, 404);
     assert_eq!(status_of(port, "/api/stop", &format!("{host}{auth}"), "").await.0, 204);
     tokio::time::timeout(Duration::from_secs(10), server).await.expect("the board stops when told").unwrap().unwrap();

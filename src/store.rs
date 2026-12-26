@@ -24,14 +24,14 @@ CREATE TABLE command (
 CREATE TABLE plan (
   id INTEGER PRIMARY KEY, repo INTEGER NOT NULL REFERENCES repo(id),
   goal TEXT NOT NULL, author TEXT NOT NULL, base TEXT NOT NULL, tip TEXT NOT NULL,
-  state TEXT NOT NULL DEFAULT 'open', budget_usd REAL, created INTEGER NOT NULL
+  state TEXT NOT NULL DEFAULT 'open', budget_usd REAL, room TEXT, created INTEGER NOT NULL
 );
 CREATE TABLE task (
   id INTEGER PRIMARY KEY, plan INTEGER NOT NULL REFERENCES plan(id),
   key TEXT NOT NULL, goal TEXT NOT NULL, kind TEXT NOT NULL, level TEXT NOT NULL,
   files TEXT NOT NULL, check_name TEXT, chain INTEGER NOT NULL,
   state TEXT NOT NULL DEFAULT 'queued', failures INTEGER NOT NULL DEFAULT 0,
-  worker TEXT, session TEXT, feedback TEXT, receipt TEXT, changed INTEGER NOT NULL,
+  pin TEXT, worker TEXT, session TEXT, feedback TEXT, receipt TEXT, changed INTEGER NOT NULL,
   UNIQUE (plan, key)
 );
 CREATE INDEX task_state ON task(state);
@@ -51,6 +51,7 @@ CREATE TABLE message (
   id INTEGER PRIMARY KEY, room TEXT NOT NULL, author TEXT NOT NULL, text TEXT NOT NULL, created INTEGER NOT NULL
 );
 CREATE INDEX message_room ON message(room, id);
+CREATE TABLE cursor (agent TEXT NOT NULL, room TEXT NOT NULL, seen INTEGER NOT NULL, PRIMARY KEY (agent, room)) WITHOUT ROWID;
 CREATE TABLE research (
   id INTEGER PRIMARY KEY, question TEXT NOT NULL UNIQUE, answer TEXT NOT NULL, sources TEXT NOT NULL,
   author TEXT NOT NULL, created INTEGER NOT NULL
@@ -100,6 +101,8 @@ pub struct Task {
     pub chain: u32,
     pub state: String,
     pub failures: u32,
+    /// The only worker that may do it.
+    pub pin: Option<String>,
     /// Who has it, or had it last.
     pub worker: Option<String>,
     pub session: Option<String>,
@@ -165,7 +168,7 @@ fn json_column<T: serde::de::DeserializeOwned>(row: &Row, i: usize, quoted: bool
 }
 
 const TASK: &str =
-    "SELECT id, plan, key, goal, kind, level, files, check_name, chain, state, failures, worker, session, feedback, receipt FROM task";
+    "SELECT id, plan, key, goal, kind, level, files, check_name, chain, state, failures, worker, session, feedback, receipt, pin FROM task";
 
 fn task_row(r: &Row) -> rusqlite::Result<Task> {
     Ok(Task {
@@ -184,6 +187,7 @@ fn task_row(r: &Row) -> rusqlite::Result<Task> {
         session: r.get(12)?,
         feedback: r.get(13)?,
         receipt: r.get(14)?,
+        pin: r.get(15)?,
     })
 }
 
@@ -311,9 +315,20 @@ impl Store {
         let plan = tx.last_insert_rowid();
         for (t, chain) in tasks.iter().zip(chain) {
             tx.execute(
-                "INSERT INTO task (plan, key, goal, kind, level, files, check_name, chain, changed)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![plan, t.key, t.goal, word(&t.kind)?, word(&t.level)?, serde_json::to_string(&t.files)?, t.check, chain, now()],
+                "INSERT INTO task (plan, key, goal, kind, level, files, check_name, chain, changed, pin)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    plan,
+                    t.key,
+                    t.goal,
+                    word(&t.kind)?,
+                    word(&t.level)?,
+                    serde_json::to_string(&t.files)?,
+                    t.check,
+                    chain,
+                    now(),
+                    t.worker
+                ],
             )?;
         }
         for t in tasks {
@@ -331,6 +346,20 @@ impl Store {
 
     pub fn plan(&self, id: i64) -> Result<Plan> {
         self.db.query_row(&format!("{PLAN} WHERE id = ?1"), [id], plan_row).optional()?.with_context(|| format!("no plan {id}"))
+    }
+
+    /// Remembers the room that waits for the result.
+    pub fn set_room(&self, plan: i64, room: &str) -> Result<()> {
+        self.db.execute("UPDATE plan SET room = ?2 WHERE id = ?1", params![plan, room])?;
+        Ok(())
+    }
+
+    /// The room to tell that the plan has ended. It is returned once.
+    pub fn take_room(&self, plan: i64) -> Result<Option<String>> {
+        let room: Option<Option<String>> =
+            self.db.query_row("SELECT room FROM plan WHERE id = ?1 AND state <> 'open'", [plan], |r| r.get(0)).optional()?;
+        self.db.execute("UPDATE plan SET room = NULL WHERE id = ?1 AND state <> 'open'", [plan])?;
+        Ok(room.flatten())
     }
 
     /// The last commit of the plan's branch that was accepted.
@@ -523,6 +552,51 @@ impl Store {
             params![room, after, limit],
             |r| Ok(Message { id: r.get(0)?, room: r.get(1)?, author: r.get(2)?, text: r.get(3)?, created: r.get(4)? }),
         )
+    }
+
+    /// The newest messages of a room, oldest first.
+    pub fn latest(&self, room: &str, limit: u32) -> Result<Vec<Message>> {
+        let mut found = self.list(
+            "SELECT id, room, author, text, created FROM message WHERE room = ?1 ORDER BY id DESC LIMIT ?2",
+            params![room, limit],
+            |r| Ok(Message { id: r.get(0)?, room: r.get(1)?, author: r.get(2)?, text: r.get(3)?, created: r.get(4)? }),
+        )?;
+        found.reverse();
+        Ok(found)
+    }
+
+    /// Rooms with messages, the busiest lately first.
+    pub fn rooms(&self) -> Result<Vec<String>> {
+        self.list("SELECT room FROM message GROUP BY room ORDER BY max(id) DESC LIMIT 50", [], |r| r.get(0))
+    }
+
+    /// Messages of others since `agent` last read the room. Who comes for the
+    /// first time gets the latest 20, not the whole history.
+    pub fn unread(&self, agent: &str, room: &str, limit: u32) -> Result<Vec<Message>> {
+        let seen: Option<i64> =
+            self.db.query_row("SELECT seen FROM cursor WHERE agent = ?1 AND room = ?2", [agent, room], |r| r.get(0)).optional()?;
+        let seen = match seen {
+            Some(s) => s,
+            None => self
+                .db
+                .query_row("SELECT id FROM message WHERE room = ?1 ORDER BY id DESC LIMIT 1 OFFSET 20", [room], |r| r.get(0))
+                .optional()?
+                .unwrap_or(0),
+        };
+        self.list(
+            "SELECT id, room, author, text, created FROM message WHERE room = ?1 AND id > ?2 AND author <> ?3 ORDER BY id LIMIT ?4",
+            params![room, seen, agent, limit],
+            |r| Ok(Message { id: r.get(0)?, room: r.get(1)?, author: r.get(2)?, text: r.get(3)?, created: r.get(4)? }),
+        )
+    }
+
+    pub fn mark_read(&self, agent: &str, room: &str, id: i64) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO cursor (agent, room, seen) VALUES (?1, ?2, ?3)
+             ON CONFLICT(agent, room) DO UPDATE SET seen = max(seen, excluded.seen)",
+            params![agent, room, id],
+        )?;
+        Ok(())
     }
 
     pub fn save_research(&self, question: &str, answer: &str, sources: &[String], author: &str) -> Result<()> {

@@ -1,6 +1,6 @@
 //! The two ports. The local one belongs to programs of this user and wants the
 //! board's token. The public one is for a tunnel, has a token of its own and
-//! reaches only the research tools.
+//! reaches only the chat and research tools.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -21,6 +21,7 @@ use tokio::sync::Notify;
 
 use crate::mcp::{self, Caller};
 use crate::sched::Board;
+use crate::tunnel::{self, Tunnel};
 
 const MAX_BODY: usize = 2 << 20;
 
@@ -58,6 +59,16 @@ pub fn token(dir: &Path, name: &str) -> Result<String> {
     }
 }
 
+/// The token of the web port: from the environment, or else from the file that
+/// earlier versions used too, so that addresses entered in websites stay valid.
+pub fn web_token(dir: &Path) -> Result<String> {
+    match std::env::var("OB_MCP_TOKEN") {
+        Ok(t) if t.len() >= 16 && t.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) => Ok(t),
+        Ok(t) if !t.is_empty() => bail!("OB_MCP_TOKEN needs at least 16 letters, digits, - or _"),
+        _ => token(dir, "mcp-token"),
+    }
+}
+
 /// Compares without telling by its duration where the difference is.
 fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |d, (x, y)| d | (x ^ y)) == 0
@@ -92,6 +103,7 @@ impl App {
 #[derive(Deserialize)]
 struct Who {
     agent: Option<String>,
+    token: Option<String>,
 }
 
 async fn answer(board: &Arc<Board>, caller: &Caller, body: &Bytes) -> Response {
@@ -135,17 +147,81 @@ async fn state(State(app): State<App>, Query(q): Query<Since>, headers: HeaderMa
 }
 
 fn snapshot(board: &Board, version: u64) -> Result<Value> {
-    let (plans, records) = board.with(|s| {
+    let (plans, records, repos) = board.with(|s| {
         let mut plans = Vec::new();
         for p in s.plans(30)? {
             let (tasks, spent, repo) = (s.tasks(p.id)?, s.spent(p.id)?, s.repo_by_id(p.repo)?.name);
             plans.push(json!({"plan": p, "repo": repo, "tasks": tasks, "spent": spent}));
         }
-        anyhow::Ok((plans, s.records()?))
+        let repos: Vec<String> = s.repos()?.into_iter().map(|r| r.name).collect();
+        anyhow::Ok((plans, s.records()?, repos))
     })?;
     let workers: Vec<Value> =
         board.worker_states().into_iter().map(|(w, state)| json!({"name": w.name, "tier": w.tier, "state": state})).collect();
-    Ok(json!({"version": version, "plans": plans, "workers": workers, "records": records}))
+    Ok(json!({"version": version, "plans": plans, "workers": workers, "records": records, "here": board.here(), "repos": repos}))
+}
+
+#[derive(Deserialize)]
+struct Room {
+    room: String,
+}
+
+async fn chat(State(app): State<App>, Query(q): Query<Room>, headers: HeaderMap) -> Response {
+    if let Err(code) = app.admit(&headers) {
+        return code.into_response();
+    }
+    match app.board.with(|s| anyhow::Ok(json!({"rooms": s.rooms()?, "messages": s.latest(&q.room, 200)?}))) {
+        Ok(v) => axum::Json(v).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct Said {
+    text: String,
+    /// Where workers named in the text work.
+    repo: Option<String>,
+    #[serde(default)]
+    may_edit: bool,
+}
+
+/// The workers that a text calls by name.
+pub fn tagged(text: &str, board: &Board) -> Vec<String> {
+    let words: Vec<String> = text
+        .split(|c: char| c.is_whitespace() || ",;:!?()".contains(c))
+        .filter_map(|w| w.strip_prefix('@'))
+        .map(|w| w.trim_end_matches('.').to_lowercase())
+        .collect();
+    board.worker_states().into_iter().map(|(w, _)| w.name.clone()).filter(|n| words.contains(&n.to_lowercase())).collect()
+}
+
+/// What the person at the dashboard writes. No app can take the name `@user`,
+/// and only here does naming a worker start it.
+async fn say(State(app): State<App>, Query(q): Query<Room>, headers: HeaderMap, body: Bytes) -> Response {
+    if let Err(code) = app.admit(&headers) {
+        return code.into_response();
+    }
+    let Ok(said) = serde_json::from_slice::<Said>(&body) else { return StatusCode::BAD_REQUEST.into_response() };
+    let text = said.text.trim();
+    if text.is_empty() || text.len() > 8000 || mcp::check_room(&q.room).is_err() {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+    let names = tagged(text, &app.board);
+    let repo = said.repo.unwrap_or_default();
+    if !names.is_empty() && app.board.with(|s| s.repo(&repo)).is_err() {
+        return (StatusCode::BAD_REQUEST, "Choose a repository for the worker. You add one with: ob repo add <path>").into_response();
+    }
+    if let Err(e) = app.board.with(|s| s.post(&q.room, "@user", text)) {
+        return (StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")).into_response();
+    }
+    if !names.is_empty()
+        && let Err(e) = app.board.ask_in_chat(&repo, &q.room, text, &names, said.may_edit).await
+        && let Err(e) = app.board.with(|s| s.post(&q.room, "@board", &format!("Could not start: {e:#}")))
+    {
+        eprintln!("chat: {e:#}");
+    }
+    app.board.changed();
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn cancel(State(app): State<App>, UrlPath(plan): UrlPath<i64>, headers: HeaderMap) -> Response {
@@ -175,6 +251,8 @@ async fn page() -> impl IntoResponse {
 fn local(app: App) -> Router {
     Router::new()
         .route("/", get(page))
+        .route("/chat", get(page))
+        .route("/api/chat", get(chat).post(say))
         .route("/mcp", post(local_mcp))
         .route("/api/state", get(state))
         .route("/api/plans/{plan}/cancel", post(cancel))
@@ -190,12 +268,17 @@ struct Public {
 }
 
 async fn public_mcp(State(p): State<Public>, Query(who): Query<Who>, headers: HeaderMap, body: Bytes) -> Response {
-    web(&p, bearer(&headers), who.agent.as_deref(), &body).await
+    web(&p, who.token.as_deref().unwrap_or(bearer(&headers)), who.agent.as_deref(), &body).await
 }
 
 /// For websites that can store an address but no header.
 async fn public_mcp_path(State(p): State<Public>, UrlPath(token): UrlPath<String>, Query(who): Query<Who>, body: Bytes) -> Response {
     web(&p, &token, who.agent.as_deref(), &body).await
+}
+
+/// For websites that drop what follows a question mark.
+async fn public_mcp_name(State(p): State<Public>, UrlPath((token, agent)): UrlPath<(String, String)>, body: Bytes) -> Response {
+    web(&p, &token, Some(&agent), &body).await
 }
 
 async fn web(p: &Public, token: &str, agent: Option<&str>, body: &Bytes) -> Response {
@@ -209,20 +292,33 @@ fn public(p: Public) -> Router {
     Router::new()
         .route("/mcp", post(public_mcp))
         .route("/mcp/{token}", post(public_mcp_path))
+        .route("/mcp/{token}/{agent}", post(public_mcp_name))
         .layer(DefaultBodyLimit::max(256 << 10))
         .with_state(p)
 }
 
 /// Serves until told to stop. Both ports listen on this machine only; a tunnel
-/// that the user starts is what makes the second one public.
-pub async fn serve(board: Arc<Board>, dir: &Path, port: u16, public_port: Option<u16>) -> Result<()> {
+/// is what makes the second one public.
+pub async fn serve(board: Arc<Board>, dir: &Path, port: u16, public_port: Option<u16>, tunnel: Option<Tunnel>) -> Result<()> {
     let listener = TcpListener::bind(("127.0.0.1", port)).await.with_context(|| format!("listen on port {port}"))?;
     let port = listener.local_addr()?.port();
     let app = App { board: Arc::clone(&board), token: token(dir, "token")?.into(), port, stop: Arc::default() };
+    let (end_tunnel, ended) = tokio::sync::oneshot::channel::<()>();
+    let mut tunnel_task = None;
     if let Some(public_port) = public_port {
         let listener = TcpListener::bind(("127.0.0.1", public_port)).await.with_context(|| format!("listen on port {public_port}"))?;
-        let router = public(Public { board: Arc::clone(&board), token: token(dir, "web-token")?.into() });
+        let token = web_token(dir)?;
+        let router = public(Public { board: Arc::clone(&board), token: token.as_str().into() });
         tokio::spawn(async move { axum::serve(listener, router).await });
+        if let Some(tunnel) = tunnel {
+            let dir = dir.to_owned();
+            tunnel_task = Some(tokio::spawn(async move {
+                let stop = async { drop(ended.await) };
+                if let Err(e) = tunnel::run(tunnel, &dir, public_port, &token, stop).await {
+                    eprintln!("tunnel: {e:#}");
+                }
+            }));
+        }
     }
     tokio::spawn(Arc::clone(&board).run());
     let stop = Arc::clone(&app.stop);
@@ -234,6 +330,10 @@ pub async fn serve(board: Arc<Board>, dir: &Path, port: u16, public_port: Option
         _ = tokio::signal::ctrl_c() => {}
     }
     board.stop_all().await;
+    drop(end_tunnel);
+    if let Some(task) = tunnel_task {
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
     Ok(())
 }
 

@@ -4,8 +4,8 @@ Give it a plan. It runs the tasks in parallel, each on the cheapest worker that 
 and hands back a few lines per task instead of logs and diffs.
 
 An expensive model leads: it splits the work, does the hard parts itself and decides. Cheap and free
-command-line tools do the rest, and ChatGPT, Gemini or Perplexity can answer research questions. One
-program, one SQLite file, nothing in the cloud.
+command-line tools do the rest, and ChatGPT, Gemini or Perplexity can answer research questions. All of
+them, and you, can talk in one chat. One program, one SQLite file, nothing in the cloud.
 
 ## How a plan runs
 
@@ -24,7 +24,7 @@ you like it.
 
 ## Start
 
-Needs git, and Rust 1.88 or newer to build.
+Needs git, and Rust 1.89 or newer to build.
 
 ```bash
 cargo install --path .                      # or --git https://github.com/Yash-Awasthi/Open-Board
@@ -34,7 +34,8 @@ ob install                                  # connect the apps found on this mac
 ```
 
 Restart the apps and ask the lead to use `plan_run`. The board starts by itself when an app needs it.
-`ob open` prints the address of the dashboard, `ob down` stops the board, `ob help` lists the rest.
+`ob open` prints the address of the dashboard, which shows plans, cost and the chat. `ob down` stops the
+board, and `ob help` lists the rest.
 
 `ob install` keeps a `.bak` of each file it changes, `--dry-run` only shows which, and `--remove` undoes
 it. It knows Claude Code and Desktop, Codex, Copilot CLI, OpenCode, Gemini CLI, Antigravity, Qwen, Grok,
@@ -72,22 +73,33 @@ its id. Whether a worker of your own has a shell is up to its arguments.
 | `plan_cancel` | Stops a plan and its workers |
 | `board_status` | Repositories, their commands, workers and recent plans |
 | `code_find` | A definition in full and its uses, instead of whole files |
-| `chat` | Messages between apps |
+| `chat_send` | Sends a message; with `wait` it returns the reply |
+| `chat_read` | Your unread messages; with `wait` it blocks until one comes |
 
 If an app gives up on a call sooner than the plan ends, the plan goes on: `board_status` shows its number.
 
-## Research by websites
+## Chat
 
-A website needs a public address for the second port, from a tunnel such as cloudflared or ngrok:
+`ob open` and then **Chat**: you see every room and write to it as `@user`.
+
+- **Name a worker to give it work,** such as `@copilot why does the login test fail?`. Choose the
+  repository below the message. It only reads, unless you tick that it may change files; then the result
+  is on a branch of its own. The answer appears in the same room.
+- **Name a connected app,** such as `@codex` or `@chatgpt`, to leave it a message. It sees it when it next
+  reads its mail, so ask it once to `call chat_read with wait` and to go on doing so.
+
+Every app joins under its own name, and a second session of the same app is `name-2`.
+
+## ChatGPT and other websites
 
 ```bash
-ob serve --web-port 4101
-ob web                      # the path to add to the tunnel's address
+ob up --tunnel ngrok --hostname <name>.ngrok-free.dev
+ob web                      # the address to enter in ChatGPT
 ```
 
-On that port there are only two tools, one to take a question and one to answer it. A website works only
-while its chat is open; if none has been there for five minutes, a worker with web search takes the
-question. Answers are kept for 30 days, so nobody searches twice.
+[docs/REMOTE.md](docs/REMOTE.md) goes through the tunnels and the steps in ChatGPT. Websites can chat and
+answer research questions, but not start work or see your code. If no website asked for a question within
+five minutes, a worker with web search takes it. Answers are kept for 30 days, so nobody searches twice.
 
 ## Know before you use it
 

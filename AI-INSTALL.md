@@ -3,7 +3,7 @@
 Run the commands from the folder that holds `Cargo.toml`. Ask the user wherever it says **ASK**, and show
 the exact error if a step fails twice. Never print or commit a token.
 
-1. `cargo --version` must show 1.88 or newer, and `git --version` must work. If not, **ASK** before you
+1. `cargo --version` must show 1.89 or newer, and `git --version` must work. If not, **ASK** before you
    install anything.
 2. `cargo install --path .`, then `ob --version`. Expect `ob 2.0.0`.
 3. **ASK** which repositories the board may work in. For each: `ob repo add <path>`.
@@ -14,8 +14,8 @@ the exact error if a step fails twice. Never print or commit a token.
    try again.
 7. Tell the user to quit and reopen the apps, and that easy tasks need `copilot` or `claude` signed in.
 
-Do not open a tunnel unless the user asks for one. Only the port given to `ob serve --web-port` may be
-public, never port 4100.
+Do not open a tunnel unless the user asks for one. `docs/REMOTE.md` has the steps. Only the second port
+may be public, never port 4100.
 
 To undo it: `ob install --remove`, `ob down`, `cargo uninstall open-board`. The folder `~/.open-board`
 holds the plans; **ASK** before you delete it.

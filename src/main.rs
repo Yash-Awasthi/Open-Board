@@ -13,6 +13,7 @@ mod sched;
 mod store;
 #[cfg(test)]
 mod tests;
+mod tunnel;
 mod worker;
 
 use std::path::{Path, PathBuf};
@@ -24,6 +25,7 @@ use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::store::Store;
+use crate::tunnel::Tunnel;
 
 const HELP: &str = "ob runs coding work in parallel on the cheapest worker that passes the check
 
@@ -33,13 +35,19 @@ const HELP: &str = "ob runs coding work in parallel on the cheapest worker that 
   ob repo list
   ob install [<app>...] [--remove] [--dry-run]
                                              connect apps; without names, those found here
-  ob up | down                               start or stop the board in the background
+  ob up [--tunnel quick|named|ngrok] [--hostname <domain>]
+                                             start in the background; a tunnel lets websites in
+  ob down                                    stop the board and its tunnel
   ob open                                    print the address of the dashboard
-  ob serve [--web-port <port>]               run in the foreground; the web port is for a tunnel
-  ob web                                     print the path and token for websites
+  ob serve [--web-port <port>] [--tunnel ...] run in the foreground
+  ob web                                     print the address to enter in ChatGPT and others
   ob mcp [--as <name>]                       what apps start; speaks MCP on standard input and output
 
-The board lives in ~/.open-board (OB_DIR) and listens on 127.0.0.1:4100 (OB_PORT).";
+The board lives in ~/.open-board (OB_DIR) and listens on 127.0.0.1:4100 (OB_PORT).
+OB_TUNNEL and OB_TUNNEL_HOST are the same as --tunnel and --hostname, at every start.";
+
+/// The port for websites when a tunnel is used and no other port is given.
+const WEB_PORT: u16 = 4101;
 
 struct Args(Vec<String>);
 
@@ -92,6 +100,10 @@ async fn is_board(port: u16, token: &str) -> bool {
 
 /// Starts the board in the background unless it runs. Returns its token.
 async fn up(dir: &Path, port: u16) -> Result<String> {
+    start_board(dir, port, &[]).await
+}
+
+async fn start_board(dir: &Path, port: u16, env: &[(&str, &str)]) -> Result<String> {
     let token = http::token(dir, "token")?;
     if listening(port).await {
         if !is_board(port, &token).await {
@@ -101,7 +113,7 @@ async fn up(dir: &Path, port: u16) -> Result<String> {
     }
     let log = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("board.log"))?;
     let mut cmd = std::process::Command::new(std::env::current_exe()?);
-    cmd.arg("serve").env("OB_DIR", dir).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
+    cmd.arg("serve").envs(env.iter().copied()).env("OB_DIR", dir).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log);
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut cmd, 0x0800_0200); // no window, own process group
     #[cfg(unix)]
@@ -116,10 +128,35 @@ async fn up(dir: &Path, port: u16) -> Result<String> {
     bail!("the board did not start; see {}", dir.join("board.log").display())
 }
 
+/// Two sessions of one app must not read each other's mail, so the second gets
+/// `name-2`. The file stays locked for as long as this process lives.
+fn own_name(dir: &Path, name: &str) -> Result<(String, std::fs::File)> {
+    let names = dir.join("names");
+    std::fs::create_dir_all(&names)?;
+    for n in 1..100 {
+        let own = if n == 1 { name.to_owned() } else { format!("{name}-{n}") };
+        let file = std::fs::File::create(names.join(format!("{}.lock", own.to_lowercase())))?;
+        if file.try_lock().is_ok() {
+            return Ok((own, file));
+        }
+    }
+    bail!("too many sessions are named {name}")
+}
+
+/// `--tunnel` and `--hostname`, or else the variables of the same meaning.
+fn tunnel_options(args: &mut Args) -> Result<(String, Option<String>)> {
+    let or = |given: Option<String>, name: &str| given.or_else(|| std::env::var(name).ok()).filter(|v| !v.is_empty());
+    let kind = or(args.value("--tunnel")?, "OB_TUNNEL").unwrap_or_else(|| "none".into());
+    let host = or(args.value("--hostname")?, "OB_TUNNEL_HOST");
+    Tunnel::from(&kind, host.as_deref())?;
+    Ok((kind, host))
+}
+
 /// Passes messages between an app and the board. Calls run side by side, so a
 /// waiting one holds up no other.
 async fn shim(dir: &Path, port: u16, name: &str) -> Result<()> {
     let token: Arc<str> = up(dir, port).await?.into();
+    let (name, _lock) = own_name(dir, name)?;
     let path: Arc<str> = format!("/mcp?agent={name}").into();
     let out = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
@@ -243,14 +280,33 @@ async fn start(mut args: Args) -> Result<()> {
         "install" => connect(args),
         "serve" => {
             let web = args.value("--web-port")?.map(|p| p.parse()).transpose().context("--web-port takes a port")?;
+            let (kind, host) = tunnel_options(&mut args)?;
+            let tunnel = Tunnel::from(&kind, host.as_deref())?;
             args.rest(0)?;
+            let web = web.or(tunnel.as_ref().map(|_| WEB_PORT));
             let board = sched::Board::new(dir.clone(), Store::open(&dir)?, worker::load(&dir)?)?;
-            http::serve(board, &dir, port()?, web).await
+            http::serve(board, &dir, port()?, web, tunnel).await
         }
         "up" => {
+            let asked = args.0.iter().any(|a| a == "--tunnel");
+            let (kind, host) = tunnel_options(&mut args)?;
             args.rest(0)?;
-            up(&dir, port()?).await?;
-            println!("running on port {}", port()?);
+            let port = port()?;
+            if asked && listening(port).await {
+                bail!("the board already runs; stop it with ob down, then start it with the tunnel");
+            }
+            start_board(&dir, port, &[("OB_TUNNEL", &kind), ("OB_TUNNEL_HOST", host.as_deref().unwrap_or(""))]).await?;
+            println!("running on port {port}");
+            if kind != "none" {
+                for _ in 0..150 {
+                    if let Ok(address) = std::fs::read_to_string(tunnel::address_file(&dir)) {
+                        println!("for websites: {}", address.trim());
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                bail!("the tunnel gave no address; see {}", dir.join("board.log").display());
+            }
             Ok(())
         }
         "down" => {
@@ -270,14 +326,15 @@ async fn start(mut args: Args) -> Result<()> {
         }
         "web" => {
             args.rest(0)?;
-            let token = http::token(&dir, "web-token")?;
-            println!(
-                "/mcp/{token}?agent=<name>\nPut the address of your tunnel before it. Whoever knows this path can answer research tasks."
-            );
+            match std::fs::read_to_string(tunnel::address_file(&dir)) {
+                Ok(address) => println!("{}", address.trim()),
+                Err(_) => println!("<address of your tunnel>/mcp/{}/chatgpt", http::web_token(&dir)?),
+            }
+            println!("Use another last word for each website. Whoever has the address can read and write the chat.");
             Ok(())
         }
         "mcp" => {
-            let name = args.value("--as")?.unwrap_or_else(|| "someone".into());
+            let name = args.value("--as")?.or_else(|| std::env::var("OB_AGENT").ok()).unwrap_or_else(|| "someone".into());
             args.rest(0)?;
             if !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
                 bail!("a name has only letters, digits, - _ and .");

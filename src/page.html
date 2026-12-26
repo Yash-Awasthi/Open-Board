@@ -20,16 +20,41 @@
   td.receipt { white-space: pre-wrap; overflow-wrap: anywhere; width: 55%; }
   .done, .ready { color: var(--ok); } .failed { color: var(--bad); } .running, .open { color: var(--busy); }
   .wide { overflow-x: auto; }
+  nav { display: flex; gap: .5rem; margin-left: auto; }
+  [aria-pressed="true"] { font-weight: 600; text-decoration: underline; }
+  [hidden] { display: none !important; }
+  #messages { list-style: none; padding: 0; margin: 1rem 0; height: min(60vh, 40rem); overflow-y: auto; border-block: 1px solid var(--line); }
+  #messages li { padding: .5rem 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+  #messages b { display: block; }
+  form { display: flex; flex-wrap: wrap; gap: .5rem; align-items: end; }
+  form label:first-child { flex: 1 1 20rem; }
+  textarea, select, input { font: inherit; }
+  textarea { display: block; width: 100%; box-sizing: border-box; }
   button { font: inherit; padding: .25rem .75rem; cursor: pointer; }
 </style>
-<header><h1>Open-Board</h1><span id="note" role="status" class="soft">Connecting</span></header>
-<p id="workers" class="soft"></p>
-<main id="plans"></main>
+<header><h1>Open-Board</h1><span id="note" role="status" class="soft">Connecting</span>
+  <nav><button id="to-plans">Plans</button><button id="to-chat">Chat</button></nav></header>
+<main>
+  <div id="plans-view"><p id="workers" class="soft"></p><div id="plans"></div></div>
+  <div id="chat-view" hidden>
+    <p class="soft" id="here"></p>
+    <label>Room <select id="room"></select></label>
+    <button id="new-room">New room</button>
+    <ol id="messages" tabindex="0" aria-label="Messages"></ol>
+    <form id="say">
+      <label>Message <textarea id="text" rows="2" maxlength="8000" required placeholder="@copilot why does the login test fail?"></textarea></label>
+      <button>Send</button>
+      <div id="ask">Ask: <span id="tags"></span>
+        <label>in <select id="repo"></select></label>
+        <label><input type="checkbox" id="may-edit"> may change files, on a branch of its own</label></div>
+    </form>
+  </div>
+</main>
 <script>
 const $ = (id) => document.getElementById(id);
 // The token arrives after the #, which browsers do not send anywhere.
 const given = location.hash.slice(1);
-if (given) { sessionStorage.setItem("token", given); history.replaceState(null, "", "/"); }
+if (given) { sessionStorage.setItem("token", given); history.replaceState(null, "", location.pathname); }
 const token = sessionStorage.getItem("token") || "";
 const auth = { headers: { Authorization: "Bearer " + token } };
 
@@ -72,6 +97,74 @@ function planView({ plan, repo, tasks, spent }) {
   return s;
 }
 
+let room = "chat";
+function view(name) {
+  for (const v of ["plans", "chat"]) {
+    $(v + "-view").hidden = v !== name;
+    $("to-" + v).setAttribute("aria-pressed", v === name);
+  }
+  history.replaceState(null, "", name === "chat" ? "/chat" : "/");
+  if (name === "chat") $("messages").scrollTop = $("messages").scrollHeight;
+}
+$("to-plans").onclick = () => view("plans");
+$("to-chat").onclick = () => view("chat");
+
+async function loadChat() {
+  const asked = room;
+  const r = await fetch("/api/chat?room=" + encodeURIComponent(asked), auth);
+  if (!r.ok) throw new Error(await r.text());
+  const d = await r.json();
+  if (asked !== room) return;
+  const rooms = [...new Set([room, "chat", ...d.rooms])].sort();
+  $("room").replaceChildren(...rooms.map((n) => { const o = el("option", n); o.value = n; o.selected = n === room; return o; }));
+  const list = $("messages");
+  // Someone who scrolled up to read is left there.
+  const atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 40;
+  list.replaceChildren(...(d.messages.length ? d.messages.map((m) => {
+    const li = el("li"), who = el("b", m.author === "@user" ? "You " : m.author + " ");
+    who.append(el("span", new Date(m.created * 1000).toLocaleString(), "soft"));
+    li.append(who, m.text);
+    return li;
+  }) : [el("li", "No messages in this room yet.", "soft")]));
+  if (atEnd) list.scrollTop = list.scrollHeight;
+}
+// Kept unless changed, so that a refresh does not take the focus or the choice.
+let offered = "";
+function offer(workers, repos) {
+  const now = JSON.stringify([workers, repos]);
+  if (now === offered) return;
+  offered = now;
+  const chosen = $("repo").value;
+  $("repo").replaceChildren(...(repos.length ? repos : [""]).map((n) => {
+    const o = el("option", n || "no repository yet"); o.value = n; o.selected = n === chosen; return o;
+  }));
+  $("tags").replaceChildren(...workers.map((w) => {
+    const b = el("button", "@" + w.name);
+    b.type = "button";
+    b.disabled = w.state !== "ready";
+    b.title = w.state;
+    b.onclick = () => { $("text").value = "@" + w.name + " " + $("text").value; $("text").focus(); };
+    return b;
+  }));
+}
+const failed = (what) => () => { $("note").textContent = what; };
+$("room").onchange = (e) => { room = e.target.value; loadChat().catch(failed("The room could not be loaded")); };
+$("new-room").onclick = () => {
+  const name = (prompt("Name of the new room") || "").trim().slice(0, 60);
+  if (name) { room = name; loadChat().catch(failed("The room could not be loaded")); }
+};
+$("say").onsubmit = async (e) => {
+  e.preventDefault();
+  const body = JSON.stringify({ text: $("text").value, repo: $("repo").value, may_edit: $("may-edit").checked });
+  const r = await fetch("/api/chat?room=" + encodeURIComponent(room), { method: "POST", body, ...auth }).catch(() => null);
+  if (r && r.ok) { $("text").value = ""; $("note").textContent = "Live"; }
+  else $("note").textContent = (r && await r.text()) || "The message was not sent";
+};
+$("text").onkeydown = (e) => {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("say").requestSubmit(); }
+};
+view(location.pathname === "/chat" ? "chat" : "plans");
+
 async function follow() {
   let since = 0, first = true;
   for (;;) {
@@ -85,6 +178,9 @@ async function follow() {
         $("workers").textContent = "Workers: " + d.workers.map((w) => `${w.name} (${w.state})`).join(", ");
         $("plans").replaceChildren(...(d.plans.length ? d.plans.map(planView) : [el("p", "No plans yet.")]));
       }
+      $("here").textContent = "Here now: " + (d.here.join(", ") || "no app");
+      offer(d.workers, d.repos);
+      if (first || d.version !== since) await loadChat();
       since = d.version; first = false;
       $("note").textContent = "Live";
     } catch {

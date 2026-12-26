@@ -32,8 +32,9 @@ a 60 second wake cooldown, and free-text results that the lead had to investigat
   are refused.
 - Workers start only in repositories that the user registered with `ob repo add`.
 - A plan names a check such as `test`. Only the user defines what `test` runs, on the command line.
-- Website clients use a second port with another token. They can claim research tasks and answer them,
-  and nothing else.
+- Website clients use a second port with another token. They can chat and answer research tasks. They
+  cannot start work, and do not learn about repositories or plans.
+- Naming a worker in the chat starts it only when the user writes it on the dashboard.
 - Text from workers and websites is shown as quoted data.
 - Workers get no shell, and a worker that changes its worktree's `.git` file fails.
 - A check runs code that workers wrote, with the user's rights. That is inherent, and the README says so.
@@ -54,7 +55,8 @@ a 60 second wake cooldown, and free-text results that the lead had to investigat
 | `find` | Search that returns whole definitions |
 | `mcp` | The tools, over stdio and HTTP |
 | `install` | Write the server entry into each app's configuration |
-| `http` | The two ports and the dashboard, `page.html` |
+| `http` | The two ports, and `page.html` with the plans and the chat |
+| `tunnel` | Run ngrok or cloudflared for the second port |
 
 ## Removed
 
