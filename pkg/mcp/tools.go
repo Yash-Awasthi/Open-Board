@@ -308,6 +308,9 @@ func (s *session) send(ctx context.Context, raw json.RawMessage) (string, error)
 	if quiet := among(posts.quiet); len(quiet) > 0 {
 		sent += "\nhas old mail unread, so may be slow: @" + strings.Join(quiet, " @")
 	}
+	if asking := among(posts.asking); len(asking) > 0 {
+		sent += "\nasking its user something, so may be slow: @" + strings.Join(asking, " @")
+	}
 	sent += s.unreached(ctx, away, unknown)
 	// Nobody who is away can answer, so waiting for them only burns time.
 	if a.Wait <= 0 || len(away)+len(unknown) == len(names) {
@@ -862,7 +865,7 @@ func (s *session) chatSend(ctx context.Context, room string, names []string, mes
 		}
 		sent.repeated = sent.repeated && reply.Repeated
 		sent.ids, sent.warnings = append(sent.ids, reply.Event.ID), append(sent.warnings, reply.Warnings...)
-		sent.away, sent.unknown, sent.quiet = reply.Away, reply.Unknown, reply.Quiet
+		sent.away, sent.unknown, sent.quiet, sent.asking = reply.Away, reply.Unknown, reply.Quiet, reply.Asking
 	}
 	return sent, nil
 }
@@ -873,6 +876,7 @@ type posted struct {
 	away     []string
 	unknown  []string
 	quiet    []string
+	asking   []string
 	repeated bool // every part had been posted before
 }
 
@@ -883,6 +887,7 @@ type postReply struct {
 	Away     []string `json:"away"`
 	Unknown  []string `json:"unknown"`
 	Quiet    []string `json:"quiet"`
+	Asking   []string `json:"asking"`
 }
 
 func (s *session) post(ctx context.Context, room, content string, once bool) (out postReply, err error) {
@@ -943,8 +948,12 @@ func splitWords(text string, max int) []string {
 // wait long-polls the inbox for messages from others, in slices the broker
 // accepts. Without a room it takes any that has mail, and returns which.
 func (s *session) wait(ctx context.Context, room string, seconds int) ([]event, string, bool, error) {
+	return s.inbox(ctx, room, seconds, maxReadBytes)
+}
+
+func (s *session) inbox(ctx context.Context, room string, seconds, maxBytes int) ([]event, string, bool, error) {
 	q := url.Values{}
-	q.Set("max_bytes", fmt.Sprint(maxReadBytes))
+	q.Set("max_bytes", fmt.Sprint(maxBytes))
 	q.Set("agent", s.me())
 	q.Set("thread", room)
 	q.Set("any", "1")
@@ -963,9 +972,16 @@ func (s *session) wait(ctx context.Context, room string, seconds int) ([]event, 
 	return out.Events, out.Thread, out.More, nil
 }
 
-// unreadNotice tells a busy agent about mail without it having to check. It
-// carries counts only, never message text, and the broker reports the same
-// mail once rather than on every call.
+// shortMail is how much unread mail rides on the result of another call, which
+// saves the turn that reading it would cost.
+const (
+	shortMail      = 3 // messages
+	shortMailBytes = 2000
+)
+
+// unreadNotice tells a busy agent about mail without it having to check: a few
+// messages as they are, more as a count. The broker reports the same mail once
+// rather than on every call.
 func (s *session) unreadNotice(ctx context.Context) string {
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()
@@ -976,7 +992,25 @@ func (s *session) unreadNotice(ctx context.Context) string {
 	if err := s.c.call(ctx, http.MethodGet, "/api/unread?"+q.Encode(), nil, &out); err != nil || len(out.Threads) == 0 {
 		return ""
 	}
-	return "\n---\n" + UnreadText(out.Threads)
+	s.mu.Lock()
+	// Subagents of Claude Code share this connection, and what one of them is
+	// shown the main session never sees. A wait in progress gets the mail itself.
+	counts := s.subagents || len(s.turns) > 0
+	// Mail from another room would change where an answer goes.
+	room := or(s.room, DefaultRoom)
+	s.mu.Unlock()
+	if counts || len(out.Threads) > 1 || out.Threads[0].Thread != room || out.Threads[0].Unread > shortMail {
+		return "\n---\n" + UnreadText(out.Threads)
+	}
+	events, _, more, err := s.inbox(ctx, room, 0, shortMailBytes)
+	if err != nil || len(events) == 0 {
+		return ""
+	}
+	text := "\n---\nnew mail in " + room + ":\n" + formatEvents(events)
+	if more {
+		text += moreUnread
+	}
+	return text
 }
 
 // Unread is one room's unread count.

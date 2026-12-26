@@ -28,6 +28,7 @@ type agentRow struct {
 	Waiting  bool      `json:"waiting"`
 	Folder   string    `json:"folder"`
 	Editing  string    `json:"editing"`
+	Asking   bool      `json:"asking"`
 
 	UnreadSince time.Time `json:"unread_since"`
 }
@@ -112,6 +113,9 @@ func formatAgents(agents []agentRow, me string, now time.Time) string {
 		line := "@" + a.Name + " waiting for a message"
 		if !a.Waiting {
 			line = fmt.Sprintf("@%s %s, seen %s ago", a.Name, a.State, shortAge(idle))
+		}
+		if a.Asking {
+			line += ", asking its user"
 		}
 		if a.Folder != "" {
 			line += ", in " + quote(a.Folder)

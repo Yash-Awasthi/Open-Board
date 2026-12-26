@@ -3,21 +3,94 @@ package install
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 )
 
-// HookClient is the only client whose hooks can wake an idle session.
-const HookClient = "claude-code"
+// hookSpec is how a client takes hooks. They share the layout of the file.
+type hookSpec struct {
+	name string
+	path []string
+	// groups are the hooks by event, given the program and its arguments.
+	groups func(command string, args []string) map[string][]any
+	// matcher is what PreToolUse must cover.
+	matcher string
+	note    string
+}
 
-// toolMatcher names the tools that change files.
-const toolMatcher = "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell"
+func command(timeout int, fields map[string]any) map[string]any {
+	h := map[string]any{"type": "command", "timeout": timeout}
+	maps.Copy(h, fields)
+	return h
+}
 
-// CheckHooks returns the program the installed hooks run, empty without any, and
-// what is wrong with them.
-func CheckHooks(e Env) (command string, problems []string) {
-	raw, _, err := readFile(filepath.Join(e.Home, ".claude", "settings.json"))
+func group(matcher string, hook map[string]any) map[string]any {
+	g := map[string]any{"hooks": []any{hook}}
+	if matcher != "" {
+		g["matcher"] = matcher
+	}
+	return g
+}
+
+// What PreToolUse covers: the tools that change files, and the one that stops to
+// ask the user.
+const (
+	claudeTools = "Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell|AskUserQuestion"
+	codexTools  = "^(Bash|apply_patch)$"
+)
+
+var hookSpecs = map[string]hookSpec{
+	"claude-code": {
+		name: "Claude Code hooks", path: []string{".claude", "settings.json"},
+		matcher: claudeTools,
+		groups: func(program string, args []string) map[string][]any {
+			run := map[string]any{"command": program, "args": append([]string{"hook"}, args...)}
+			wait := command(43200, run)
+			wait["asyncRewake"] = true
+			return map[string][]any{
+				// Waits in the background after each turn and wakes the session on mail.
+				"Stop": {group("", wait)},
+				// Compaction can drop what the agent had claimed from its memory.
+				"SessionStart": {group("compact", command(5, run))},
+				"PreToolUse":   {group(claudeTools, command(5, run))},
+				"PostToolUse":  {group("AskUserQuestion", command(5, run))},
+			}
+		},
+	},
+	"codex": {
+		name: "Codex hooks", path: []string{".codex", "hooks.json"},
+		matcher: codexTools,
+		note:    "Codex skips new hooks until you trust them: run /hooks in it",
+		groups: func(program string, args []string) map[string][]any {
+			// Codex takes one command line. Quotes only where needed: PowerShell would
+			// print a quoted path rather than run it.
+			if strings.ContainsAny(program, " \t") {
+				program = `"` + program + `"`
+			}
+			run := map[string]any{"command": strings.Join(append([]string{program, "hook", "codex"}, args...), " ")}
+			return map[string][]any{
+				// Cannot wake an idle session, only keep a turn from ending on unread mail.
+				"Stop":         {group("", command(5, run))},
+				"SessionStart": {group("compact", command(5, run))},
+				"PreToolUse":   {group(codexTools, command(5, run))},
+			}
+		},
+	},
+}
+
+// HasHooks reports whether ApplyHooks knows the client.
+func HasHooks(client string) bool { return hookSpecs[client].name != "" }
+
+// CheckHooks returns the program the client's installed hooks run, empty without
+// any, and what is wrong with them.
+func CheckHooks(e Env, client string) (command string, problems []string) {
+	spec := hookSpecs[client]
+	path := filepath.Join(append([]string{e.Home}, spec.path...)...)
+	raw, _, err := readFile(path)
 	if err != nil {
 		return "", []string{err.Error()}
 	}
@@ -29,19 +102,19 @@ func CheckHooks(e Env) (command string, problems []string) {
 	}
 	if raw = strings.TrimPrefix(raw, "\ufeff"); strings.TrimSpace(raw) != "" {
 		if err := json.Unmarshal([]byte(raw), &doc); err != nil {
-			return "", []string{"cannot parse settings.json: " + err.Error()}
+			return "", []string{"cannot parse " + filepath.Base(path) + ": " + err.Error()}
 		}
 	}
-	for _, event := range []string{"PreToolUse", "SessionStart", "Stop"} {
+	for _, event := range slices.Sorted(maps.Keys(spec.groups("", nil))) {
 		found := false
 		for _, group := range doc.Hooks[event] {
 			for _, h := range group.Hooks {
-				if !isOurHook(h) {
+				program := ourProgram(h)
+				if program == "" {
 					continue
 				}
-				found = true
-				command = h.(map[string]any)["command"].(string)
-				if event == "PreToolUse" && group.Matcher != toolMatcher {
+				found, command = true, program
+				if event == "PreToolUse" && group.Matcher != spec.matcher {
 					problems = append(problems, "PreToolUse covers only "+group.Matcher)
 				}
 			}
@@ -65,36 +138,19 @@ func (c Client) Registered(e Env, name string) bool {
 	return err == nil && strings.Contains(raw, name)
 }
 
-// ApplyHooks adds the Open-Board hooks to Claude Code's user settings, or
-// removes them. Hooks that are not ours are left as they are.
-func ApplyHooks(e Env, command string, args []string, remove, dryRun bool) Result {
-	path := filepath.Join(e.Home, ".claude", "settings.json")
-	res := Result{Client: HookClient, Name: "Claude Code hooks", Path: path, Format: "hooks"}
+// ApplyHooks adds the Open-Board hooks to the client's user settings, or removes
+// them. Hooks that are not ours are left as they are.
+func ApplyHooks(e Env, client, command string, args []string, remove, dryRun bool) Result {
+	spec := hookSpecs[client]
+	path := filepath.Join(append([]string{e.Home}, spec.path...)...)
+	res := Result{Client: client, Name: spec.name, Path: path, Format: "hooks"}
 	manual := func(err error) Result {
 		res.Status, res.Detail = "manual", err.Error()
 		return res
 	}
 
-	hook := func(extra map[string]any) map[string]any {
-		h := map[string]any{"type": "command", "command": command, "args": append([]string{"hook"}, args...)}
-		for k, v := range extra {
-			h[k] = v
-		}
-		return h
-	}
-	ours := map[string]any{
-		// Waits in the background after each turn and wakes the session on mail.
-		"Stop": map[string]any{"hooks": []any{hook(map[string]any{"asyncRewake": true, "timeout": 43200})}},
-		// Compaction can drop what the agent had claimed from its memory.
-		"SessionStart": map[string]any{"matcher": "compact", "hooks": []any{hook(map[string]any{"timeout": 5})}},
-		"PreToolUse": map[string]any{"matcher": toolMatcher,
-			"hooks": []any{hook(map[string]any{"timeout": 5})}},
-	}
-	shown := map[string]any{}
-	for event, group := range ours {
-		shown[event] = []any{group}
-	}
-	snippet, err := marshal(map[string]any{"hooks": shown})
+	ours := spec.groups(command, args)
+	snippet, err := marshal(map[string]any{"hooks": ours})
 	if err != nil {
 		return manual(err)
 	}
@@ -127,14 +183,14 @@ func ApplyHooks(e Env, command string, args []string, remove, dryRun bool) Resul
 		}
 		hooks = map[string]any{}
 	}
-	for event, entry := range ours {
+	for event, entries := range ours {
 		groups, ok := hooks[event].([]any)
 		if !ok && hooks[event] != nil {
 			return manual(fmt.Errorf("hooks.%s in %s is not a list (add the snippet manually)", event, path))
 		}
 		groups = withoutOurs(groups)
 		if !remove {
-			groups = append(groups, entry)
+			groups = append(groups, entries...)
 		}
 		if len(groups) == 0 {
 			delete(hooks, event)
@@ -168,6 +224,8 @@ func ApplyHooks(e Env, command string, args []string, remove, dryRun bool) Resul
 	res.Status = "written"
 	if remove {
 		res.Status = "removed"
+	} else if spec.note != "" {
+		res.Detail = strings.TrimPrefix(res.Detail+"; "+spec.note, "; ")
 	}
 	return res
 }
@@ -184,7 +242,7 @@ func withoutOurs(groups []any) []any {
 		}
 		var others []any
 		for _, h := range list {
-			if !isOurHook(h) {
+			if ourProgram(h) == "" {
 				others = append(others, h)
 			}
 		}
@@ -198,11 +256,24 @@ func withoutOurs(groups []any) []any {
 	return kept
 }
 
-func isOurHook(h any) bool {
+// commandLine splits the program from the arguments that follow "hook".
+var commandLine = regexp.MustCompile(`^(?:"([^"]+)"|(\S+)) hook( |$)`)
+
+// ourProgram returns the program h runs if h is one of this program's hooks.
+func ourProgram(h any) string {
 	hook, _ := h.(map[string]any)
-	command, _ := hook["command"].(string)
-	args, _ := hook["args"].([]any)
+	program, _ := hook["command"].(string)
+	if args, _ := hook["args"].([]any); len(args) == 0 || args[0] != "hook" {
+		m := commandLine.FindStringSubmatch(program)
+		if m == nil {
+			return ""
+		}
+		program = m[1] + m[2]
+	}
 	// Not filepath.Base: a config may hold the other OS's separator.
-	name := command[strings.LastIndexAny(command, `/\`)+1:]
-	return len(args) > 0 && args[0] == "hook" && strings.TrimSuffix(strings.ToLower(name), ".exe") == "ob"
+	name := program[strings.LastIndexAny(program, `/\`)+1:]
+	if strings.TrimSuffix(strings.ToLower(name), ".exe") != "ob" {
+		return ""
+	}
+	return program
 }

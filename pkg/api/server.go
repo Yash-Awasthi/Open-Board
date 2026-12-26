@@ -57,6 +57,7 @@ type Server struct {
 	postCh chan struct{} // closed and replaced on every post; wakes inbox long-polls
 
 	notices notices
+	asking  asking
 }
 
 // postSignal returns a channel that closes on the next post.
@@ -674,6 +675,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 			away, unknown, quiet := s.absent(d, parsed.Mentions)
 			writeJSON(w, http.StatusOK, map[string]any{
 				"event": earlier, "warnings": warnings, "away": away, "unknown": unknown, "quiet": quiet, "repeated": true,
+				"asking": s.askingAmong(channel, parsed.Mentions),
 			})
 			return
 		}
@@ -787,6 +789,7 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 	away, unknown, quiet := s.absent(d, parsed.Mentions)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"event": event, "warnings": warnings, "away": away, "unknown": unknown, "quiet": quiet,
+		"asking": s.askingAmong(channel, parsed.Mentions),
 	})
 }
 
@@ -1432,6 +1435,8 @@ type agentView struct {
 	UnreadSince *time.Time `json:"unread_since,omitempty"`
 	// Editing is the file it changed last, if that was just now.
 	Editing string `json:"editing,omitempty"`
+	// Asking means it waits for its user to answer a question.
+	Asking bool `json:"asking,omitempty"`
 }
 
 func agentViews(list []db.Agent) []agentView {
@@ -1539,6 +1544,7 @@ func (s *Server) handleAgents(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			views[i].Editing = editing[v.Name]
+			views[i].Asking = s.asking.is(channel+"/"+v.Name, time.Now())
 			if since, err := d.UnreadSince(v.Name); err == nil && !since.IsZero() {
 				views[i].UnreadSince = &since
 			}

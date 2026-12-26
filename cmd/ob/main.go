@@ -108,7 +108,7 @@ func run(argv []string) int {
 	case "mcp":
 		return cmdMCP(g, rest)
 	case "hook":
-		return cmdHook(g)
+		return cmdHook(g, rest...)
 	case "guard":
 		return cmdGuard(g, rest)
 	case "install":
@@ -1349,7 +1349,7 @@ func cmdInstall(g global, args []string) int {
 	remove := fs.Bool("remove", false, "remove the entry instead of writing it")
 	name := fs.String("name", "open-board", "server name used in every config")
 	command := fs.String("command", "", "bridge executable (default: this binary)")
-	hooks := fs.Bool("hooks", false, "also add Claude Code hooks: wake an idle session on mail, stop edits to locked files")
+	hooks := fs.Bool("hooks", false, "also add hooks to Claude Code and Codex: hear of mail, stop edits to locked files")
 	pos, ok := parse(fs, args)
 	if !ok {
 		return 2
@@ -1411,9 +1411,9 @@ func cmdInstall(g global, args []string) int {
 	for _, c := range targets {
 		results = append(results, install.Apply(c, env, entry, server, *remove, *dry, force))
 		// Removing the server must not leave hooks behind that call it.
-		if c.ID == install.HookClient && (*hooks || *remove) {
+		if install.HasHooks(c.ID) && (*hooks || *remove) {
 			hookArgs := []string{"--server", g.server, "--channel", g.channel}
-			results = append(results, install.ApplyHooks(env, cmdPath, hookArgs, *remove, *dry))
+			results = append(results, install.ApplyHooks(env, c.ID, cmdPath, hookArgs, *remove, *dry))
 		}
 	}
 

@@ -102,7 +102,10 @@ func (s *Server) handleTouch(w http.ResponseWriter, r *http.Request) {
 		Channel string   `json:"channel"`
 		Session string   `json:"session"`
 		HostPID int      `json:"host_pid"`
+		Hosts   []int    `json:"host_pids"`
 		Paths   []string `json:"paths"`
+		Quiet   bool     `json:"quiet"`  // leave the mail for someone else to hear of
+		Asking  bool     `json:"asking"` // about to ask its user something
 	}
 	if !decodeBody(w, r, &req) {
 		return
@@ -113,23 +116,26 @@ func (s *Server) handleTouch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	running := map[string]bool{}
-	self, bySession := "", false
+	var sessions []agents.Session
 	for _, a := range list {
-		if a.PID <= 0 || !agents.Alive(a.PID) {
-			continue
-		}
-		running[a.Name] = true
-		// The session id changes on /clear while the MCP server lives on, so the
-		// shared parent process is the fallback.
-		if req.Session != "" && a.Session == req.Session {
-			self, bySession = a.Name, true
-		} else if !bySession && a.HostPID > 1 && a.HostPID == req.HostPID {
-			self = a.Name
+		if a.PID > 0 && agents.Alive(a.PID) {
+			running[a.Name] = true
+			sessions = append(sessions, agents.Session{Name: a.Name, ID: a.Session, HostPID: a.HostPID})
 		}
 	}
+	if req.HostPID > 0 {
+		req.Hosts = append(req.Hosts, req.HostPID)
+	}
+	self := agents.FindSession(sessions, req.Session, req.Hosts)
 	if self == "" {
 		writeJSON(w, http.StatusOK, map[string]any{})
 		return
+	}
+	// An app that keeps its session id from its MCP servers tells it to its hooks.
+	for _, a := range list {
+		if a.Name == self && a.Session == "" && req.Session != "" {
+			_ = d.BindAgent(self, req.Session, a.HostPID, a.Folder)
+		}
 	}
 
 	held, err := d.ListLocks()
@@ -166,10 +172,15 @@ func (s *Server) handleTouch(w http.ResponseWriter, r *http.Request) {
 		}
 		out["also"] = also
 	}
-	if threads, err := d.Unread(self, false); err == nil && len(threads) > 0 &&
-		s.notices.tell(channel+"/"+self, threads[0].LastID, time.Now()) {
-		out["threads"] = threads
+	asks := req.Asking
+	if !req.Quiet {
+		if threads, err := d.Unread(self, req.Asking); err == nil && len(threads) > 0 &&
+			s.notices.tell(channel+"/"+self, threads[0].LastID, time.Now()) {
+			out["threads"] = threads
+			asks = false // it reads that first
+		}
 	}
+	s.asking.set(channel+"/"+self, asks, time.Now())
 	_ = d.TouchAgent(self, "")
 	writeJSON(w, http.StatusOK, out)
 }

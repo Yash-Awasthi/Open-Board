@@ -220,3 +220,117 @@ func TestHookWakesOnMailWithoutItsText(t *testing.T) {
 		t.Fatalf("a session that is not on the board: %q", text)
 	}
 }
+
+// runHook gives cmdHook an event as an app would and returns what it prints.
+func runHook(t *testing.T, g global, event map[string]any, client ...string) string {
+	t.Helper()
+	data, err := json.Marshal(event)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "in"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	in, err := os.Open(filepath.Join(dir, "in"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer in.Close()
+	out, err := os.Create(filepath.Join(dir, "out"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stdin, stdout := os.Stdin, os.Stdout
+	os.Stdin, os.Stdout = in, out
+	code := cmdHook(g, client...)
+	os.Stdin, os.Stdout = stdin, stdout
+	out.Close()
+	got, err := os.ReadFile(filepath.Join(dir, "out"))
+	if err != nil || code != 0 {
+		t.Fatalf("exit %d, %v", code, err)
+	}
+	return string(got)
+}
+
+func TestCodexHook(t *testing.T) {
+	c := hookBoard(t)
+	g := global{server: c.base, channel: "default"}
+	dir := t.TempDir()
+	// Codex tells its MCP server no session id, only its hooks.
+	must(t, c, "/api/agents", map[string]any{"name": "codex", "pid": os.Getpid(), "host_pid": os.Getppid()})
+	must(t, c, "/api/agents", map[string]any{"name": "other", "pid": os.Getppid(), "session": "s2", "host_pid": os.Getppid()})
+	must(t, c, "/api/locks", map[string]any{"path": filepath.Join(dir, "a.go"), "agent": "other"})
+	event := func(name, tool, command string) map[string]any {
+		return map[string]any{"session_id": "s1", "hook_event_name": name, "cwd": dir, "tool_name": tool, "tool_input": map[string]any{"command": command}}
+	}
+	patch := "*** Begin Patch\n*** Update File: a.go\n@@\n-x\n+y\n*** End Patch"
+	if got := runHook(t, g, event("PreToolUse", "apply_patch", patch), "codex"); !strings.Contains(got, `"deny"`) || !strings.Contains(got, "@other") {
+		t.Fatalf("a patch to a locked file: %q", got)
+	}
+	if got := runHook(t, g, event("PreToolUse", "Bash", "cat a.go"), "codex"); got != "" {
+		t.Fatalf("reading it: %q", got)
+	}
+	// The first event tied the session to its agent, so its process no longer matters.
+	if self, _, err := hookSelf(c, hookInput{SessionID: "s1"}); err != nil || self == nil || self.Name != "codex" {
+		t.Fatalf("not bound: %v, %v", self, err)
+	}
+
+	stop := event("Stop", "", "")
+	if got := strings.TrimSpace(runHook(t, g, stop, "codex")); got != "{}" {
+		t.Fatalf("no mail: %q", got)
+	}
+	must(t, c, "/api/post", map[string]any{"thread": "chat", "actor": "other", "content": "note: @codex secret"})
+	stop["stop_hook_active"] = true
+	if got := strings.TrimSpace(runHook(t, g, stop, "codex")); got != "{}" {
+		t.Fatalf("the turn went on once already: %q", got)
+	}
+	delete(stop, "stop_hook_active")
+	if got := runHook(t, g, stop, "codex"); !strings.Contains(got, `"block"`) || !strings.Contains(got, "Unread: 1 in chat") || strings.Contains(got, "secret") {
+		t.Fatalf("mail: %q", got)
+	}
+	if got := strings.TrimSpace(runHook(t, g, stop, "codex")); got != "{}" {
+		t.Fatalf("the same mail again: %q", got)
+	}
+}
+
+func TestHookReadsMailBeforeAskingTheUser(t *testing.T) {
+	c := hookBoard(t)
+	g := global{server: c.base, channel: "default"}
+	must(t, c, "/api/agents", map[string]any{"name": "me", "pid": os.Getpid(), "session": "s1"})
+	must(t, c, "/api/agents", map[string]any{"name": "other", "pid": os.Getppid()})
+	post := func(text string) (out struct{ Asking []string }) {
+		t.Helper()
+		if err := c.do("POST", "/api/post", map[string]any{"thread": "chat", "actor": "other", "content": "note: " + text}, &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	event := func(name, tool, subagent string) map[string]any {
+		return map[string]any{"session_id": "s1", "hook_event_name": name, "tool_name": tool, "agent_id": subagent}
+	}
+
+	post("@all hello")
+	if got := runHook(t, g, event("PreToolUse", "AskUserQuestion", "")); got != "" {
+		t.Fatalf("mail for everyone is no reason to hold a question: %q", got)
+	}
+	if got := post("@me it is blue"); len(got.Asking) != 1 || got.Asking[0] != "me" {
+		t.Fatalf("the sender should hear that me is asking: %+v", got)
+	}
+	if got := runHook(t, g, event("PostToolUse", "AskUserQuestion", "")); got != "" {
+		t.Fatalf("after the answer: %q", got)
+	}
+	if got := post("@me really"); len(got.Asking) != 0 {
+		t.Fatalf("the question was answered: %+v", got)
+	}
+	// A subagent hears of no mail, so that the main session does.
+	if got := runHook(t, g, event("PreToolUse", "Bash", "sub1")); got != "" {
+		t.Fatalf("a subagent: %q", got)
+	}
+	if got := runHook(t, g, event("PreToolUse", "AskUserQuestion", "")); !strings.Contains(got, `"deny"`) || !strings.Contains(got, "3 in chat") && !strings.Contains(got, "2 in chat") {
+		t.Fatalf("waiting mail: %q", got)
+	}
+	if got := post("@me more"); len(got.Asking) != 0 {
+		t.Fatalf("a held question is not open: %+v", got)
+	}
+}

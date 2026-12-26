@@ -32,7 +32,7 @@ func TestDoctorFindsWhatIsBroken(t *testing.T) {
 		t.Errorf("no app: %+v", got)
 	}
 
-	claude, _ := install.Lookup(install.HookClient)
+	claude, _ := install.Lookup("claude-code")
 	exe := filepath.Join(home, "ob")
 	if err := os.WriteFile(exe, nil, 0o700); err != nil {
 		t.Fatal(err)
@@ -44,7 +44,7 @@ func TestDoctorFindsWhatIsBroken(t *testing.T) {
 	if got := find(c, "hooks"); got.OK || !strings.Contains(got.Detail, "not installed") {
 		t.Errorf("no hooks: %+v", got)
 	}
-	install.ApplyHooks(env, exe, nil, false, false)
+	install.ApplyHooks(env, "claude-code", exe, nil, false, false)
 	if got := find(c, "hooks"); !got.OK {
 		t.Errorf("fresh hooks: %+v", got)
 	}

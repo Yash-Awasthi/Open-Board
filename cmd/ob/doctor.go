@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/Yash-Awasthi/open-board/pkg/install"
@@ -63,14 +64,12 @@ func examine(c *apiClient, env install.Env) []check {
 	}
 
 	var joined, without []string
-	claude := false
 	for _, client := range install.Clients() {
 		if !client.Installed(env) {
 			continue
 		}
 		if client.Registered(env, install.ServerName("open-board")) {
 			joined = append(joined, client.ID)
-			claude = claude || client.ID == install.HookClient
 		} else {
 			without = append(without, client.ID)
 		}
@@ -85,14 +84,19 @@ func examine(c *apiClient, env install.Env) []check {
 		out = append(out, check{"apps", true, detail, ""})
 	}
 
-	const fix = "ob install --client claude-code --hooks, then restart Claude Code"
-	switch command, problems := install.CheckHooks(env); {
-	case len(problems) > 0:
-		out = append(out, check{"hooks", false, strings.Join(problems, "; "), fix})
-	case command != "":
-		out = append(out, check{"hooks", true, "Claude Code runs " + command, ""})
-	case claude:
-		out = append(out, check{"hooks", false, "not installed, so locks do not stop edits and mail wakes nobody", fix})
+	for _, client := range install.Clients() {
+		if !install.HasHooks(client.ID) {
+			continue
+		}
+		fix := "ob install --client " + client.ID + " --hooks, then restart " + client.Name
+		switch command, problems := install.CheckHooks(env, client.ID); {
+		case len(problems) > 0:
+			out = append(out, check{"hooks", false, client.Name + ": " + strings.Join(problems, "; "), fix})
+		case command != "":
+			out = append(out, check{"hooks", true, client.Name + " runs " + command, ""})
+		case slices.Contains(joined, client.ID):
+			out = append(out, check{"hooks", false, client.Name + ": not installed, so locks do not stop its edits", fix})
+		}
 	}
 
 	if path, err := guardHook(); err == nil {

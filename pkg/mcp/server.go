@@ -167,6 +167,8 @@ type session struct {
 	maxWait  int
 	inflight map[string]context.CancelFunc
 	turns    map[*turn]bool
+	// subagents may be calling over this connection too.
+	subagents bool
 
 	joinOnce    sync.Once // for clients that never initialize
 	projectOnce sync.Once
@@ -439,6 +441,7 @@ func (s *session) join(ctx context.Context, client string) {
 	}
 	agent := s.agent
 	s.maxWait = clientWait(client, s.c)
+	s.subagents = strings.HasPrefix(SanitizeName(client), "claude-code")
 	s.mu.Unlock()
 	if s.c != nil && s.c.PID > 0 && strings.HasPrefix(SanitizeName(client), "claude-code") {
 		// Another agent started from a Claude shell inherits the variable too.

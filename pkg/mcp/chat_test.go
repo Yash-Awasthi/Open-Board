@@ -41,6 +41,12 @@ type agent struct {
 
 func startAgent(t *testing.T, broker, name string) *agent {
 	t.Helper()
+	return startApp(t, broker, name, "test")
+}
+
+// startApp is startAgent for a client that calls itself app.
+func startApp(t *testing.T, broker, name, app string) *agent {
+	t.Helper()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	c := mcp.NewClient(broker, "default")
@@ -48,7 +54,7 @@ func startAgent(t *testing.T, broker, name string) *agent {
 	a := &agent{t: t, in: inW, dec: json.NewDecoder(outR), done: make(chan error, 1)}
 	go func() { a.done <- mcp.Serve(context.Background(), inR, outW, c); outW.Close() }()
 	t.Cleanup(func() { inW.Close() })
-	a.rpc("initialize", map[string]any{"protocolVersion": "2025-06-18", "clientInfo": map[string]any{"name": "test"}})
+	a.rpc("initialize", map[string]any{"protocolVersion": "2025-06-18", "clientInfo": map[string]any{"name": app}})
 	return a
 }
 

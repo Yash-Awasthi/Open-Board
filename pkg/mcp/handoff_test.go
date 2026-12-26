@@ -8,7 +8,7 @@ import (
 
 func TestReleasedTaskCarriesItsNotes(t *testing.T) {
 	ts := realBroker(t)
-	alpha, beta := startAgent(t, ts.URL, "alpha"), startAgent(t, ts.URL, "beta")
+	alpha, beta := startAgent(t, ts.URL, "alpha"), startApp(t, ts.URL, "beta", "claude-code")
 	task := func(a *agent, args map[string]any) string { return say(a, "board_task", args) }
 
 	task(alpha, map[string]any{"op": "add", "title": "parse"})

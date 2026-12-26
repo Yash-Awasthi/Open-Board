@@ -63,7 +63,7 @@ func TestHistoryStartsAtTheLastSummary(t *testing.T) {
 
 func TestMailSkippedByASummaryStaysUnread(t *testing.T) {
 	ts := realBroker(t)
-	alpha, beta := startAgent(t, ts.URL, "alpha"), startAgent(t, ts.URL, "beta")
+	alpha, beta := startAgent(t, ts.URL, "alpha"), startApp(t, ts.URL, "beta", "claude-code")
 	say(alpha, "chat_send", map[string]any{"message": "summary: nothing yet"})
 	say(alpha, "chat_send", map[string]any{"to": "beta", "message": "please answer"})
 	for i := range 4 {

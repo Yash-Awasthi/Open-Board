@@ -100,7 +100,8 @@ func (n *notices) listen(ctx context.Context, key string) (context.Context, func
 
 // handleUnread counts an agent's unread mail per thread, without its text.
 //
-// once=1 stays quiet about mail it already reported. wait=N blocks until
+// once=1 stays quiet about mail it already reported, and direct=1 leaves out
+// @all. wait=N blocks until
 // someone names the agent directly; a newer waiter replaces an older one, which
 // is told so with "replaced".
 func (s *Server) handleUnread(w http.ResponseWriter, r *http.Request) {
@@ -124,7 +125,8 @@ func (s *Server) handleUnread(w http.ResponseWriter, r *http.Request) {
 
 	wait, _ := strconv.Atoi(q.Get("wait"))
 	if wait <= 0 {
-		threads, err := d.Unread(agent, false)
+		s.asking.set(key, false, time.Now()) // it is at work
+		threads, err := d.Unread(agent, q.Get("direct") == "1")
 		if err != nil {
 			writeBoardErr(w, err)
 			return
