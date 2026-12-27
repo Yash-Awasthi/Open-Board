@@ -788,6 +788,21 @@ async fn status_of(port: u16, path: &str, headers: &str, body: &str) -> (u16, St
     (answer.split(' ').nth(1).unwrap().parse().unwrap(), answer)
 }
 
+#[test]
+fn processes_that_start_together_share_one_token() {
+    let s = Setup::new(vec![]);
+    for round in 0..50 {
+        let name = format!("token-{round}");
+        let made: Vec<String> = std::thread::scope(|scope| {
+            let all: Vec<_> = (0..8).map(|_| scope.spawn(|| http::token(&s.temp.0, &name).unwrap())).collect();
+            all.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        assert!(made.iter().all(|t| t.len() == 64 && *t == made[0]), "{made:?}");
+    }
+    std::fs::write(s.temp.0.join("empty"), "").unwrap();
+    assert!(http::token(&s.temp.0, "empty").is_err());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_ports_admit_only_who_they_should() {
     let s = Setup::new(vec![]);

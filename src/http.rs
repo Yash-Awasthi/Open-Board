@@ -36,27 +36,31 @@ struct App {
 /// Reads a token file, or makes one that only this user can read.
 pub fn token(dir: &Path, name: &str) -> Result<String> {
     let path = dir.join(name);
-    match std::fs::read_to_string(&path) {
-        Ok(t) if t.trim().len() >= 32 => return Ok(t.trim().to_owned()),
-        Ok(_) => bail!("{} holds no valid token; delete it to get a new one", path.display()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    // Another process may have made the file and not yet filled it. An empty
+    // token must never be returned: it would admit everyone.
+    for _ in 0..100 {
+        match std::fs::read_to_string(&path) {
+            Ok(t) if t.trim().len() >= 32 => return Ok(t.trim().to_owned()),
+            Ok(_) => std::thread::sleep(Duration::from_millis(10)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let mut bytes = [0u8; 32];
+                getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no random numbers: {e}"))?;
+                let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+                std::fs::create_dir_all(dir)?;
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true).create_new(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+                match options.open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, token.as_bytes())) {
+                    Ok(()) => return Ok(token),
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => return Err(e).with_context(|| format!("write {}", path.display())),
+                }
+            }
+            Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        }
     }
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("no random numbers: {e}"))?;
-    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    std::fs::create_dir_all(dir)?;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let written = options.open(&path).and_then(|mut f| std::io::Write::write_all(&mut f, token.as_bytes()));
-    match written {
-        Ok(()) => Ok(token),
-        // Another process was first; its token counts.
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(std::fs::read_to_string(&path)?.trim().to_owned()),
-        Err(e) => Err(e).with_context(|| format!("write {}", path.display())),
-    }
+    bail!("{} holds no valid token; delete it to get a new one", path.display())
 }
 
 /// The token of the web port: from the environment, or else from the file that
